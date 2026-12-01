@@ -295,8 +295,8 @@ at `0°` on stop/restart.
 2. If the camera tilts **down** when moving from `0°` toward `90°`, flip `direction`
    between `-1` and `1` in `[tilt]` of `doa_tracker.toml`.
 3. If `0° -> 90°` rotates **more** than 90° physically, increase `turn_rate_dps`
-   (e.g. `150.0` so each move pulses shorter). If it rotates **less** than 90°,
-   decrease `turn_rate_dps` (e.g. `95.0`).
+   (default `240.0`; e.g. `280.0` so each move pulses shorter). If it rotates **less**
+   than 90°, decrease `turn_rate_dps` (e.g. `200.0`).
 4. If over many scans gravity makes downward travel slightly faster than upward
    travel, raise `down_speed_ratio` slightly (e.g. `1.05`).
 

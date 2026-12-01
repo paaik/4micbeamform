@@ -22,7 +22,7 @@ BOOT_CONFIG=/boot/firmware/config.txt
 echo "==> Installing system packages"
 apt-get update
 apt-get install -y python3-venv python3-dev build-essential python3-lgpio python3-spidev \
-    python3-numpy libusb-1.0-0 fonts-dejavu-core i2c-tools libportaudio2 alsa-utils
+    python3-numpy libusb-1.0-0 fonts-dejavu-core i2c-tools libportaudio2 libsndfile1 alsa-utils
 apt-get install -y --no-install-recommends python3-picamera2
 
 echo "==> Enabling SPI (LCD) and I2C (reSpeaker I2S firmware control)"

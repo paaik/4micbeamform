@@ -61,7 +61,7 @@ DEFAULTS = {
         "servo_type": "continuous",
         "stop_pulse_us": 1500,
         "spin_offset_us": 130,
-        "turn_rate_dps": 120.0,
+        "turn_rate_dps": 240.0,
         "down_speed_ratio": 1.0,
         "start_elevation_deg": 0.0,
         "min_pulse_us": 1000,

@@ -33,6 +33,7 @@ log = logging.getLogger(__name__)
 TRACK_LOG = Path(__file__).resolve().parent.parent / "logs" / "drone_track.csv"
 STOP_TOL_DEG = 0.25
 SETTLE_DEG = 2.5
+SPIN_POLL_S = 0.005
 
 
 def best_detection(detections, min_confidence: float):
@@ -101,7 +102,7 @@ def move_continuous_blocking(driver, current_deg: float, goal_deg: float, tilt: 
             rem = deadline - time.monotonic()
             if rem <= 0:
                 break
-            time.sleep(min(1.0 / UPDATE_HZ, rem))
+            time.sleep(min(SPIN_POLL_S, rem))
     finally:
         driver.release()
     actual_dt = max(0.0, time.monotonic() - t0)
@@ -176,6 +177,7 @@ class TiltController:
         self.spin_dir = 0
         self.spin_t = None
         self.spin_started_at = None
+        self.arrived_target = self.target if abs(self.elevation - self.target) <= SETTLE_DEG else None
 
     def run(self, stop: threading.Event) -> None:
         last = time.monotonic()
@@ -230,7 +232,7 @@ class TiltController:
             log.info("Drone lost at %.1f° elevation; scanning", self.elevation)
             self.mode, self.lock, self.last_logged = "scan", None, None
             self.scan_index = min(range(len(self.scan)), key=lambda i: abs(self.scan[i] - self.elevation))
-            self.target, self.arrived_at = self.scan[self.scan_index], None
+            self.target, self.arrived_at, self.arrived_target = self.scan[self.scan_index], None, None
         if self.mode == "scan":
             self._advance_scan(now)
 
@@ -284,13 +286,17 @@ class TiltController:
         at_limit = (delta > 0 and self.elevation >= high - 1e-3) or (delta < 0 and self.elevation <= low + 1e-3)
 
         if self.spin_dir != 0:
+            rate = turn_rate_dps(self.spin_dir > 0, self.cfg)
             timed_out = (
                 self.spin_started_at is not None
                 and (time.monotonic() - self.spin_started_at) >= max_spin_seconds(self.cfg)
             )
             crossed = delta * self.spin_dir <= 0
-            if abs(delta) <= STOP_TOL_DEG or (crossed and abs(delta) <= SETTLE_DEG) or at_limit or timed_out:
+            # Normal target arrival (including minor OS wakeup overshoot): stop cleanly without reversing.
+            overshoot_cap = max(SETTLE_DEG * 2.0, rate * 0.04)
+            if abs(delta) <= STOP_TOL_DEG or (crossed and abs(delta) <= overshoot_cap) or at_limit or timed_out:
                 self._stop_motor()
+                self.arrived_target = self.target
                 return 1.0 / UPDATE_HZ
             want_dir = 1 if delta > 0 else -1
             if want_dir != self.spin_dir:
@@ -298,7 +304,8 @@ class TiltController:
                 if self.driver is None:
                     return 1.0 / UPDATE_HZ
         else:
-            if abs(delta) <= SETTLE_DEG or at_limit:
+            if self.arrived_target == self.target or abs(delta) <= SETTLE_DEG or at_limit:
+                self.arrived_target = self.target
                 return 1.0 / UPDATE_HZ
             self._start_spin(1 if delta > 0 else -1)
             if self.driver is None:
@@ -306,7 +313,7 @@ class TiltController:
 
         rate = turn_rate_dps(self.spin_dir > 0, self.cfg)
         rem_s = abs(self.target - self.elevation) / rate
-        return max(0.002, min(1.0 / UPDATE_HZ, rem_s))
+        return max(0.001, min(SPIN_POLL_S, rem_s))
 
     def _step_positional(self, elapsed: float) -> None:
         delta = self.target - self.elevation
@@ -337,6 +344,7 @@ class TiltController:
         ref = self.elevation if self.continuous else self.target
         if entering_track or abs(goal - ref) >= self.cfg["deadband_deg"]:
             self.target = goal
+            self.arrived_target = None
 
     def _record(self, detection: dict, seq: int) -> None:
         """Append one track sample. Failures are logged once and then ignored."""
@@ -382,8 +390,10 @@ class TiltController:
             self.track_log = None
 
     def _advance_scan(self, now: float) -> None:
-        tol = SETTLE_DEG if self.continuous else 0.05
-        if (self.continuous and self.spin_dir != 0) or abs(self.elevation - self.target) > tol or len(self.scan) < 2:
+        if self.continuous:
+            if self.spin_dir != 0 or (self.arrived_target != self.target and abs(self.elevation - self.target) > SETTLE_DEG) or len(self.scan) < 2:
+                return
+        elif abs(self.elevation - self.target) > 0.05 or len(self.scan) < 2:
             return
         if self.arrived_at is None:
             self.arrived_at = now
@@ -392,7 +402,7 @@ class TiltController:
         if not 0 <= self.scan_index + self.scan_step < len(self.scan):
             self.scan_step = -self.scan_step
         self.scan_index += self.scan_step
-        self.target, self.arrived_at = self.scan[self.scan_index], None
+        self.target, self.arrived_at, self.arrived_target = self.scan[self.scan_index], None, None
 
     def _send_positional(self) -> None:
         try:
