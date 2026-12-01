@@ -208,7 +208,7 @@ class BpfTracker:
 class Analyzer:
     """Cut audio into overlapping frames; each frame gives a display column and detector results."""
 
-    def __init__(self, cfg: dict, rate: int, cnn=None):
+    def __init__(self, cfg: dict, rate: int, cnn=None, on_cnn_error=None):
         self.n = cfg["fft_size"]
         self.hop = max(1, round(cfg["hop_s"] * rate))
         self.window = np.hanning(self.n).astype(np.float32)
@@ -223,6 +223,7 @@ class Analyzer:
         self.tracker = BpfTracker(cfg)
         self.background_s = cfg["background_s"]
         self.cnn = cnn
+        self.on_cnn_error = on_cnn_error
         if self.cnn is not None:
             self.cnn.reset(rate)
 
@@ -241,8 +242,15 @@ class Analyzer:
             tracker = self.tracker
             learn = not tracker.detected or time.monotonic() - tracker.since > self.background_s
             comb = self.detector.analyse(power, learn)
-            cnn_updates = self.cnn.feed(block) if self.cnn is not None else []
-            cnn_step = cnn_updates[-1] if cnn_updates else None
+            cnn_step = None
+            if self.cnn is not None:
+                try:
+                    cnn_updates = self.cnn.feed(block)
+                    cnn_step = cnn_updates[-1] if cnn_updates else None
+                except Exception as exc:
+                    if self.on_cnn_error is not None:
+                        self.on_cnn_error(exc)
+                    self.cnn = None
             rms = float(np.sqrt(np.mean(np.square(block, dtype=np.float64))))
             yield scaled.tobytes(), comb, 20.0 * math.log10(rms + 1e-12), cnn_step
 
@@ -341,8 +349,13 @@ class AcousticModule:
                     self._report()
                     continue
                 self.last_audio = time.monotonic()
-                for column, comb, level, cnn_step in self.analyzer.feed(block):
-                    self._frame(column, comb, level, cnn_step)
+                try:
+                    for column, comb, level, cnn_step in self.analyzer.feed(block):
+                        self._frame(column, comb, level, cnn_step)
+                except Exception as exc:
+                    log.exception("Acoustic frame analysis failed: %s", exc)
+                    self._fail("analysis error: {}".format(exc))
+                    continue
                 self._report()
         finally:
             self._close()
@@ -384,7 +397,7 @@ class AcousticModule:
         self.cnn_result = None
         self.cnn_detected = False
         self.cnn_since = None
-        self.analyzer = Analyzer(self.cfg, self.rate, cnn=self.cnn)
+        self.analyzer = Analyzer(self.cfg, self.rate, cnn=self.cnn, on_cnn_error=self._handle_cnn_error)
         self.hub.reset({
             "device": self.device,
             "rate": self.rate,
@@ -409,16 +422,25 @@ class AcousticModule:
         last = None
         native = int(info["default_samplerate"])
         for rate in dict.fromkeys((self.cfg["sample_rate"] or native, native, 48000, 44100)):
+            blocksize = max(256, round(rate * 0.05))
             for channels in dict.fromkeys((1, int(info["max_input_channels"]))):
-                try:
-                    self.sd.check_input_settings(device=index, samplerate=rate, channels=channels, dtype="float32")
-                    stream = self.sd.InputStream(device=index, samplerate=rate, channels=channels,
-                                                 dtype="float32", callback=self._callback)
-                    stream.start()
-                    return stream, int(rate)
-                except Exception as exc:
-                    last = exc
+                for bs in (blocksize, 0):
+                    try:
+                        self.sd.check_input_settings(device=index, samplerate=rate, channels=channels, dtype="float32")
+                        stream = self.sd.InputStream(device=index, samplerate=rate, channels=channels,
+                                                     blocksize=bs, dtype="float32", callback=self._callback)
+                        stream.start()
+                        return stream, int(rate)
+                    except Exception as exc:
+                        last = exc
         raise RuntimeError("cannot open {}: {}".format(name.strip(), last))
+
+    def _handle_cnn_error(self, exc: Exception) -> None:
+        self.cnn_error = str(exc)
+        self.cnn_detected = False
+        self.cnn_since = None
+        log.error("Acoustic CNN inference failed (spectrogram continues without CNN): %s", exc)
+        self._report(force=True, notify=True)
 
     def _frame(self, column: bytes, comb, level: float, cnn_step=None) -> None:
         now = time.monotonic()

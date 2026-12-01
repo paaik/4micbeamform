@@ -38,7 +38,7 @@ import sys, tomllib
 cfg = tomllib.load(open(sys.argv[1], "rb"))
 func = {12: 4, 13: 4, 18: 2, 19: 2}
 pins = set()
-for section, default in (("servo", 13), ("tilt", 12)):
+for section, default in (("servo", 12), ("tilt", 13)):
     servo = cfg.get(section, {})
     if servo.get("enabled", True) and servo.get("backend", "auto") != "software":
         pins.add(int(servo.get("gpio", default)))

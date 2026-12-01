@@ -41,6 +41,7 @@ UPDATE_HZ = 50.0
 REOPEN_S = 5.0
 EDGE_HYSTERESIS_DEG = 10.0
 PAN_STOP_TOL_DEG = 0.3
+PAN_SPIN_POLL_S = 0.005
 
 
 class ServoError(Exception):
@@ -172,7 +173,7 @@ def move_pan_continuous_blocking(driver, current_shaft: float, goal_shaft: float
             rem = deadline - time.monotonic()
             if rem <= 0:
                 break
-            time.sleep(min(1.0 / UPDATE_HZ, rem))
+            time.sleep(min(PAN_SPIN_POLL_S, rem))
     finally:
         driver.release()
     actual_dt = max(0.0, time.monotonic() - t0)
@@ -323,7 +324,7 @@ END_CHANGES = {
 def pan_test(servo: dict) -> int:
     """Test the pan servo across CCW 0->90->180->0 and CW 0->270->180->0."""
     driver = open_driver(servo)
-    if servo.get("servo_type", "positional") == "continuous":
+    if servo.get("servo_type", "continuous") == "continuous":
         shaft = 0.0
         log.info(
             "Pan servo on GPIO%d via %s (continuous cable-safe ±180° mode: %.0f°/s at %d±%d us)",
@@ -416,12 +417,13 @@ class ServoController:
     def __init__(self, servo: dict, state):
         self.cfg = servo
         self.state = state
-        self.continuous = servo.get("servo_type", "positional") == "continuous"
+        self.continuous = servo.get("servo_type", "continuous") == "continuous"
         self.driver = None
         self.angle = 90.0
         self.target = 90.0
         self.shaft_deg = 0.0
         self.target_shaft = 0.0
+        self.arrived_target = 0.0
         self.spin_dir = 0
         self.spin_t = None
         self.spin_started_at = None
@@ -504,6 +506,7 @@ class ServoController:
                 goal = unwrap_pan_shaft(azimuth, self.shaft_deg, self.cfg)
                 if abs(goal - self.shaft_deg) >= self.cfg["deadband_deg"]:
                     self.target_shaft = goal
+                    self.arrived_target = None
             if self.driver is None:
                 return 1.0 / UPDATE_HZ
             return self._step_continuous()
@@ -576,13 +579,16 @@ class ServoController:
         at_limit = (delta > 0 and self.shaft_deg >= limit - 1e-3) or (delta < 0 and self.shaft_deg <= -limit + 1e-3)
 
         if self.spin_dir != 0:
+            rate = pan_turn_rate_dps(self.spin_dir > 0, self.cfg)
             timed_out = (
                 self.spin_started_at is not None
                 and (time.monotonic() - self.spin_started_at) >= max_pan_spin_seconds(self.cfg)
             )
             crossed = delta * self.spin_dir <= 0
-            if abs(delta) <= PAN_STOP_TOL_DEG or (crossed and abs(delta) <= settle) or at_limit or timed_out:
+            overshoot_cap = max(settle * 2.0, rate * 0.04)
+            if abs(delta) <= PAN_STOP_TOL_DEG or (crossed and abs(delta) <= overshoot_cap) or at_limit or timed_out:
                 self._stop_motor()
+                self.arrived_target = self.target_shaft
                 return 1.0 / UPDATE_HZ
             want_dir = 1 if delta > 0 else -1
             if want_dir != self.spin_dir:
@@ -590,7 +596,8 @@ class ServoController:
                 if self.driver is None:
                     return 1.0 / UPDATE_HZ
         else:
-            if abs(delta) <= settle or at_limit:
+            if self.arrived_target == self.target_shaft or abs(delta) <= settle or at_limit:
+                self.arrived_target = self.target_shaft
                 return 1.0 / UPDATE_HZ
             self._start_spin(1 if delta > 0 else -1)
             if self.driver is None:
@@ -598,7 +605,7 @@ class ServoController:
 
         rate = pan_turn_rate_dps(self.spin_dir > 0, self.cfg)
         rem_s = abs(self.target_shaft - self.shaft_deg) / rate
-        return max(0.002, min(1.0 / UPDATE_HZ, rem_s))
+        return max(0.001, min(PAN_SPIN_POLL_S, rem_s))
 
     def _send_positional(self) -> None:
         try:

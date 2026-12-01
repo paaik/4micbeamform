@@ -32,21 +32,24 @@ enabled = true
 refresh_hz = 8.0
 
 [servo]
-# Pan motor on the pan-tilt kit (GPIO13, header pin 33): positional (180°) SG90.
+# Pan motor on the pan-tilt kit — Signal Pin 32 (GPIO12, RP1 hardware PWM0 channel 0):
+# 360° continuous-rotation SG90 with cable-safe ±180° unwrapping around center_azimuth_deg (0°):
+#   - CCW branch: 0° -> +90° -> +180°  (azimuths 0° -> 90° -> 180°)
+#   - CW branch:  0° -> -90° -> -180°  (azimuths 0° -> 270° -> 180°)
+# Crosses 0° directly (350° <-> 10° moves -10° <-> +10°). Beyond 180° + seam_hysteresis_deg,
+# unwinds back through 0° so the camera wire never wraps past half a turn or loops twice.
+# Automatically unwinds back to 0° on stop/restart.
 enabled = true
-gpio = 13                  # header pin 33; RP1 hardware PWM0 channel 1
+gpio = 12                  # header pin 32; RP1 hardware PWM0 channel 0
 backend = "auto"           # "hardware" (sysfs PWM), "software" (lgpio), "auto"
-servo_type = "positional"  # "positional" (180° SG90) or "continuous" (360° SG90)
-min_pulse_us = 500         # pulse for servo 0 degrees; raise it if the SG90 buzzes at the end stop
-max_pulse_us = 2400        # pulse for servo 180 degrees; lower it if the SG90 buzzes at the end stop
-center_azimuth_deg = 0.0   # array azimuth the horn faces at servo 90 degrees
-direction = 1              # -1 if the horn turns away from the sound
-# Sources outside the half the SG90 can reach (center_azimuth_deg +/- 90 degrees):
-# "park"   - wait facing center_azimuth_deg (servo 90) until the source comes back within reach
-# "flip"   - turn so the horn's rear end points at them (full 360, but the camera then faces away)
-# "clamp"  - hold the horn at the nearest end stop
-# "mirror" - point at the same angle reflected to the front
-out_of_range = "park"
+servo_type = "continuous"  # "continuous" (360° SG90) or "positional" (180° SG90)
+stop_pulse_us = 1500       # neutral pulse for continuous servo
+spin_offset_us = 130       # pulse offset while turning (1630 us CCW, 1370 us CW)
+turn_rate_dps = 240.0      # calibrated deg/s at spin_offset_us: raise if 180° turns >180°, lower if <180°
+cw_speed_ratio = 1.0       # adjust slightly (e.g. 1.03 or 0.97) if CW and CCW speeds differ
+seam_hysteresis_deg = 10.0 # extra margin at 180° (max twist ±190°) so targets near 180° don't thrash
+center_azimuth_deg = 0.0   # array azimuth the camera faces at startup (shaft 0°)
+direction = 1              # -1 if CCW/CW pan direction is reversed
 # While the camera is locked on a drone, follow the drone's azimuth in the image instead of the sound.
 camera_assist = true
 # The pan-tilt camera is not at the array centre, so a sound's azimuth is not the heading
@@ -57,38 +60,39 @@ camera_right_cm = 5.0
 # matter more; 0 ignores it. Set it near the range you expect drones at.
 sound_range_m = 10.0
 deadband_deg = 3.0         # ignore heading changes smaller than this
-max_speed_dps = 300.0      # slew limit, degrees per second
-release_after_s = 2.0      # stop pulses after this long still (quiet, no buzz); 0 holds torque
+# Only used if servo_type = "positional":
+min_pulse_us = 500
+max_pulse_us = 2400
+out_of_range = "park"
+max_speed_dps = 300.0
+release_after_s = 2.0
 
 [tilt]
-# Tilt motor on the pan-tilt kit (GPIO12, header pin 32): 360° continuous-rotation SG90,
-# scanning 0° (level horizon) to 90° (straight up).
-# Pulses stop_pulse_us +/- spin_offset_us only briefly for the exact angle change needed,
-# then releases PWM (0 us) so it stops cleanly at each scan stop and never spins 360°.
-# Automatically parks back to start_elevation_deg (0°) on stop/restart.
+# Tilt motor on the pan-tilt kit — Signal Pin 33 (GPIO13, RP1 hardware PWM0 channel 1):
+# Positional (180°) SG90 scanning 0° (level horizon) to 90° (straight up).
 enabled = true
-gpio = 12                  # header pin 32; RP1 hardware PWM0 channel 0
+gpio = 13                  # header pin 33; RP1 hardware PWM0 channel 1
 backend = "auto"
-servo_type = "continuous"  # "continuous" (360° SG90) or "positional" (180° SG90)
-stop_pulse_us = 1500       # neutral pulse for continuous servo
-spin_offset_us = 130       # pulse offset while turning (1370 us up, 1630 us down)
-turn_rate_dps = 240.0      # calibrated deg/s at spin_offset_us: raise if it turns >90°, lower if <90°
-down_speed_ratio = 1.0     # set e.g. 1.05 if gravity makes downward tilt slightly faster over time
-start_elevation_deg = 0.0  # start with camera level (0°); parks back here on stop/restart
-direction = -1             # -1: <1500 us tilts up (CCW), >1500 us tilts down (CW); set 1 to flip
+servo_type = "positional"  # "positional" (180° SG90) or "continuous" (360° SG90)
+min_pulse_us = 550         # pulse for servo 0°; raise slightly if it buzzes at 90° elevation
+max_pulse_us = 2350        # pulse for servo 180°
+level_servo_deg = 90.0     # servo angle where the camera looks level (elevation 0°)
+direction = -1             # -1: smaller servo angle tilts up toward 90°; set 1 to reverse
 min_elevation_deg = 0.0    # horizon
 max_elevation_deg = 90.0   # zenith (straight up)
+start_elevation_deg = 0.0  # start level (0°)
 scan_elevations = [0.0, 45.0, 90.0]
-scan_dwell_s = 1.0         # pause (motor stopped, 0 us) at each scan angle for sharp frames
+scan_dwell_s = 1.0         # pause at each scan stop for sharp frames
+scan_speed_dps = 60.0      # tilt speed while scanning
+max_speed_dps = 120.0      # tilt speed while following a drone
 deadband_deg = 2.0         # ignore elevation changes smaller than this while following
 min_confidence = 0.4       # detector confidence needed to lock on
 lost_after_s = 2.0         # go back to scanning after this long without a detection
-# Only used if servo_type = "positional":
-min_pulse_us = 1000
-max_pulse_us = 2000
-level_servo_deg = 90.0
-scan_speed_dps = 60.0
-max_speed_dps = 120.0
+# Only used if servo_type = "continuous":
+stop_pulse_us = 1500
+spin_offset_us = 130
+turn_rate_dps = 240.0
+down_speed_ratio = 1.0
 
 [camera]
 # Raspberry Pi Camera v2 (IMX219), streamed as MJPEG at http://<pi>:8765/camera.mjpg

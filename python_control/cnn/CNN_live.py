@@ -20,6 +20,11 @@ import torch
 import torch.nn as nn
 
 try:
+    torch.set_num_threads(min(2, max(1, torch.get_num_threads())))
+except Exception:
+    pass
+
+try:
     import librosa as _librosa
 except ImportError:
     _librosa = None
@@ -204,14 +209,15 @@ class LiveDroneCNN:
         self._since_hop = 0
 
     def predict_melspec(self, norm_logmel: np.ndarray) -> dict:
-        mel_t = torch.tensor(norm_logmel, dtype=torch.float32, device=self.device).unsqueeze(0).unsqueeze(0)
+        arr = np.ascontiguousarray(norm_logmel, dtype=np.float32)
+        mel_t = torch.frombuffer(bytearray(arr.tobytes()), dtype=torch.float32).reshape(1, 1, *arr.shape).to(self.device)
         with torch.no_grad():
-            probs = torch.softmax(self.model(mel_t), dim=1)[0].detach().cpu().numpy()
+            probs = [float(p) for p in torch.softmax(self.model(mel_t), dim=1)[0].detach().cpu().tolist()]
 
-        cls_idx = int(np.argmax(probs))
+        cls_idx = max(range(len(probs)), key=probs.__getitem__)
         label = self.class_names[cls_idx]
-        conf = float(probs[cls_idx])
-        drone_prob = float(probs[self.drone_index])
+        conf = probs[cls_idx]
+        drone_prob = probs[self.drone_index]
         is_drone = (cls_idx == self.drone_index) and (conf >= self.conf_threshold)
         return {
             "label": label,
