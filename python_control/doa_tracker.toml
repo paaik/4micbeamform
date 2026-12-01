@@ -19,6 +19,14 @@ poll_hz = 20.0
 source = "auto_beam"
 # Only follow the source while the XVF3800 reports speech; otherwise hold the last heading.
 speech_only = true
+# Reject weak false VAD triggers (servo buzz / room murmur ~7e4; real speech/sound is ~5e5-5e6+).
+min_speech_energy = 150000.0
+# Require a consistent direction for this long before updating tracked_deg (ignores brief clicks).
+confirm_s = 0.2
+# Circular smoothing (0 < smoothing <= 1) while following a continuous sound.
+smoothing = 0.35
+# Ignore beamformer updates while either pan or tilt servo moves + this decay tail (seconds).
+mute_during_servo_s = 0.5
 
 [dashboard]
 enabled = true
@@ -50,8 +58,8 @@ cw_speed_ratio = 1.0       # adjust slightly (e.g. 1.03 or 0.97) if CW and CCW s
 seam_hysteresis_deg = 10.0 # extra margin at 180° (max twist ±190°) so targets near 180° don't thrash
 center_azimuth_deg = 0.0   # array azimuth the camera faces at startup (shaft 0°)
 direction = 1              # -1 if CCW/CW pan direction is reversed
-# While the camera is locked on a drone, follow the drone's azimuth in the image instead of the sound.
-camera_assist = true
+# Keep false so pan azimuth is ALWAYS controlled by the XVF3800 beamformer (only tilt uses camera vision).
+camera_assist = false
 # The pan-tilt camera is not at the array centre, so a sound's azimuth is not the heading
 # the camera must use. It sits this far along 0°, and this far toward 270° (right, looking along 0°).
 camera_forward_cm = 7.5
@@ -59,7 +67,9 @@ camera_right_cm = 5.0
 # The sound is aimed as if it were this far from the array centre. Closer makes the offset
 # matter more; 0 ignores it. Set it near the range you expect drones at.
 sound_range_m = 10.0
-deadband_deg = 3.0         # ignore heading changes smaller than this
+deadband_deg = 8.0         # ignore small heading jitters (camera HFOV is 62.2°; prevents open-loop drift)
+min_move_deg = 6.0         # minimum step (>= 1 full 20 ms 50 Hz PWM cycle) so micro-pulses never drift
+move_cooldown_s = 0.35     # minimum pause between continuous-pan moves
 # Only used if servo_type = "positional":
 min_pulse_us = 500
 max_pulse_us = 2400
@@ -82,10 +92,11 @@ min_elevation_deg = 0.0    # horizon
 max_elevation_deg = 90.0   # zenith (straight up)
 start_elevation_deg = 0.0  # start level (0°)
 scan_elevations = [0.0, 45.0, 90.0]
-scan_dwell_s = 1.0         # pause at each scan stop for sharp frames
+scan_dwell_s = 2.0         # pause at each scan stop for silent listening + sharp frames
 scan_speed_dps = 60.0      # tilt speed while scanning
 max_speed_dps = 120.0      # tilt speed while following a drone
 deadband_deg = 2.0         # ignore elevation changes smaller than this while following
+release_after_s = 0.3      # turn off tilt PWM once settled so the SG90 doesn't buzz near the mics (0 = keep holding)
 min_confidence = 0.4       # detector confidence needed to lock on
 lost_after_s = 2.0         # go back to scanning after this long without a detection
 # Only used if servo_type = "continuous":

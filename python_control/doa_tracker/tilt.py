@@ -177,6 +177,8 @@ class TiltController:
         self.spin_dir = 0
         self.spin_t = None
         self.spin_started_at = None
+        self.holding = False
+        self.settled_at = None
         self.arrived_target = self.target if abs(self.elevation - self.target) <= SETTLE_DEG else None
 
     def run(self, stop: threading.Event) -> None:
@@ -240,7 +242,7 @@ class TiltController:
             return 1.0 / UPDATE_HZ
         if self.continuous:
             return self._step_continuous()
-        self._step_positional(min(elapsed, 0.1))
+        self._step_positional(min(elapsed, 0.1), now)
         return 1.0 / UPDATE_HZ
 
     def _integrate_spin(self, now: float) -> None:
@@ -315,13 +317,24 @@ class TiltController:
         rem_s = abs(self.target - self.elevation) / rate
         return max(0.001, min(SPIN_POLL_S, rem_s))
 
-    def _step_positional(self, elapsed: float) -> None:
+    def _step_positional(self, elapsed: float, now: float) -> None:
         delta = self.target - self.elevation
         if abs(delta) > 0.05:
             speed = self.cfg["max_speed_dps"] if self.mode == "track" else self.cfg["scan_speed_dps"]
             step = speed * elapsed
             self.elevation += max(-step, min(step, delta))
+            self.settled_at = None
             self._send_positional()
+        else:
+            if self.settled_at is None:
+                self.settled_at = now
+            release_after = float(self.cfg.get("release_after_s", 0.3))
+            if self.holding and release_after > 0.0 and (now - self.settled_at) >= release_after:
+                try:
+                    self.driver.release()
+                    self.holding = False
+                except OSError as exc:
+                    self._fail(exc)
 
     def _follow_detections(self, now: float) -> None:
         result = None if self.hub is None else self.hub.latest_result()
@@ -407,6 +420,7 @@ class TiltController:
     def _send_positional(self) -> None:
         try:
             self.driver.pulse(pulse_us(servo_angle(self.elevation, self.cfg), self.cfg))
+            self.holding = True
         except OSError as exc:
             self._fail(exc)
 
@@ -416,6 +430,8 @@ class TiltController:
         self.spin_dir = 0
         self.spin_t = None
         self.spin_started_at = None
+        self.holding = False
+        self.settled_at = None
         if self.driver is not None:
             try:
                 self.driver.close()

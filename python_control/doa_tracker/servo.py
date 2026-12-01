@@ -431,6 +431,7 @@ class ServoController:
         self.source = "sound"
         self.holding = False
         self.last_move = 0.0
+        self.last_stop_t = -math.inf
         self.last_attempt = -math.inf
         self.error = None
 
@@ -502,11 +503,14 @@ class ServoController:
             self.source = source
 
         if self.continuous:
-            if azimuth is not None:
-                goal = unwrap_pan_shaft(azimuth, self.shaft_deg, self.cfg)
-                if abs(goal - self.shaft_deg) >= self.cfg["deadband_deg"]:
-                    self.target_shaft = goal
-                    self.arrived_target = None
+            if azimuth is not None and self.spin_dir == 0:
+                cooldown = float(self.cfg.get("move_cooldown_s", 0.35))
+                min_step = max(float(self.cfg["deadband_deg"]), float(self.cfg.get("min_move_deg", 6.0)))
+                if (now - self.last_stop_t) >= cooldown:
+                    goal = unwrap_pan_shaft(azimuth, self.shaft_deg, self.cfg)
+                    if abs(goal - self.shaft_deg) >= min_step:
+                        self.target_shaft = goal
+                        self.arrived_target = None
             if self.driver is None:
                 return 1.0 / UPDATE_HZ
             return self._step_continuous()
@@ -556,6 +560,7 @@ class ServoController:
         self.spin_t = None
         self.spin_started_at = None
         self.holding = False
+        self.last_stop_t = time.monotonic()
 
     def _start_spin(self, want_dir: int) -> None:
         pulse = pan_spin_pulse_us(want_dir > 0, self.cfg)

@@ -20,6 +20,10 @@ DEFAULTS = {
     "tracking": {
         "source": "auto_beam",
         "speech_only": True,
+        "min_speech_energy": 150000.0,
+        "confirm_s": 0.2,
+        "smoothing": 0.35,
+        "mute_during_servo_s": 0.5,
     },
     "dashboard": {
         "enabled": True,
@@ -46,11 +50,13 @@ DEFAULTS = {
         "center_azimuth_deg": 0.0,
         "direction": 1,
         "out_of_range": "park",
-        "camera_assist": True,
+        "camera_assist": False,
         "camera_forward_cm": 7.5,
         "camera_right_cm": 5.0,
         "sound_range_m": 10.0,
-        "deadband_deg": 3.0,
+        "deadband_deg": 8.0,
+        "min_move_deg": 6.0,
+        "move_cooldown_s": 0.35,
         "max_speed_dps": 300.0,
         "release_after_s": 2.0,
     },
@@ -71,10 +77,11 @@ DEFAULTS = {
         "min_elevation_deg": 0.0,
         "max_elevation_deg": 90.0,
         "scan_elevations": [0.0, 45.0, 90.0],
-        "scan_dwell_s": 1.0,
+        "scan_dwell_s": 2.0,
         "scan_speed_dps": 60.0,
         "max_speed_dps": 120.0,
         "deadband_deg": 2.0,
+        "release_after_s": 0.3,
         "min_confidence": 0.4,
         "lost_after_s": 2.0,
     },
@@ -165,6 +172,15 @@ def validate(settings: dict) -> None:
             raise ValueError("{}.{} must be one of {}".format(section, key, ", ".join(map(str, allowed))))
     if settings["device"]["poll_hz"] <= 0:
         raise ValueError("device.poll_hz must be positive")
+    tracking = settings["tracking"]
+    if tracking["min_speech_energy"] < 0:
+        raise ValueError("tracking.min_speech_energy cannot be negative")
+    if not 0.0 <= tracking["confirm_s"] <= 5.0:
+        raise ValueError("tracking.confirm_s must be 0-5 seconds")
+    if not 0.0 < tracking["smoothing"] <= 1.0:
+        raise ValueError("tracking.smoothing must be in (0, 1]")
+    if not 0.0 <= tracking["mute_during_servo_s"] <= 5.0:
+        raise ValueError("tracking.mute_during_servo_s must be 0-5 seconds")
     if settings["lcd"]["refresh_hz"] <= 0:
         raise ValueError("lcd.refresh_hz must be positive")
     for section in ("servo", "tilt"):
@@ -192,6 +208,10 @@ def validate(settings: dict) -> None:
             raise ValueError("servo.cw_speed_ratio must be 0.5-2.0")
         if not 0.0 <= pan["seam_hysteresis_deg"] <= 45.0:
             raise ValueError("servo.seam_hysteresis_deg must be 0-45 degrees")
+        if not 0.0 <= pan["min_move_deg"] <= 45.0:
+            raise ValueError("servo.min_move_deg must be 0-45 degrees")
+        if not 0.0 <= pan["move_cooldown_s"] <= 5.0:
+            raise ValueError("servo.move_cooldown_s must be 0-5 seconds")
 
     tilt = settings["tilt"]
     if settings["servo"]["enabled"] and tilt["enabled"] and settings["servo"]["gpio"] == tilt["gpio"]:
@@ -219,8 +239,8 @@ def validate(settings: dict) -> None:
     scan = tilt["scan_elevations"]
     if not isinstance(scan, list) or not scan or not all(low <= float(e) <= high for e in scan):
         raise ValueError("tilt.scan_elevations must be a non-empty list within min/max_elevation_deg")
-    if tilt["scan_speed_dps"] <= 0 or tilt["scan_dwell_s"] < 0 or tilt["lost_after_s"] <= 0:
-        raise ValueError("tilt.scan_speed_dps and lost_after_s must be positive, scan_dwell_s not negative")
+    if tilt["scan_speed_dps"] <= 0 or tilt["scan_dwell_s"] < 0 or tilt["lost_after_s"] <= 0 or tilt["release_after_s"] < 0:
+        raise ValueError("tilt.scan_speed_dps and lost_after_s must be positive; scan_dwell_s and release_after_s not negative")
 
     camera = settings["camera"]
     if not (64 <= camera["width"] <= 3280 and 64 <= camera["height"] <= 2464):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import copy
 import logging
 import math
@@ -11,6 +12,10 @@ import time
 from .transport import Transport, TransportError, open_transport
 
 log = logging.getLogger(__name__)
+
+CONFIRM_SPREAD_DEG = 20.0
+FRESH_ACQUIRE_GAP_S = 0.75
+SNAP_JUMP_DEG = 30.0
 
 BEAM_NAMES = ("Beam 1", "Beam 2", "Free-running", "Auto-select")
 
@@ -49,6 +54,18 @@ def degrees(radians):
     return math.degrees(value) % 360.0
 
 
+def wrap180(angle_deg: float) -> float:
+    return (angle_deg + 180.0) % 360.0 - 180.0
+
+
+def circular_mean_deg(angles: list[float]) -> float:
+    sin_sum = sum(math.sin(math.radians(a)) for a in angles)
+    cos_sum = sum(math.cos(math.radians(a)) for a in angles)
+    if sin_sum * sin_sum + cos_sum * cos_sum < 1e-12:
+        return angles[-1] % 360.0
+    return math.degrees(math.atan2(sin_sum, cos_sum)) % 360.0
+
+
 def route_label(pair):
     category, source = int(pair[0]), int(pair[1])
     name = SIGNAL_CATEGORIES.get(category, "category {}".format(category))
@@ -78,7 +95,7 @@ INFO_LIVE = (
     ("AEC_FIXEDBEAMSELEVATION_VALUES", "fixed_elevation_deg", lambda v: [degrees(x) for x in v]),
 )
 
-FAST_EXTRAS = ("AEC_SPENERGY_VALUES", "AUDIO_MGR_SELECTED_AZIMUTHS")
+FAST_EXTRAS = ("AUDIO_MGR_SELECTED_AZIMUTHS",)
 
 
 class SharedState:
@@ -124,6 +141,13 @@ class DoaPoller:
         self.device = device
         self.source = tracking["source"]
         self.speech_only = tracking["speech_only"]
+        self.min_speech_energy = float(tracking.get("min_speech_energy", 0.0))
+        self.smoothing = float(tracking.get("smoothing", 0.35))
+        self.mute_during_servo_s = float(tracking.get("mute_during_servo_s", 0.5))
+        confirm_s = float(tracking.get("confirm_s", 0.2))
+        self.confirm_polls = max(1, round(confirm_s * device["poll_hz"])) if confirm_s > 0 else 1
+        self.recent_raw: collections.deque[float | None] = collections.deque(maxlen=self.confirm_polls)
+        self.servo_mute_until = -math.inf
         self.state = state
         self.period = 1.0 / device["poll_hz"]
         self.transport: Transport | None = None
@@ -167,6 +191,10 @@ class DoaPoller:
 
         doa = self.transport.read("DOA_VALUE")
         self.azimuths = self.transport.read("AEC_AZIMUTH_VALUES")
+        try:
+            self.energy = self.transport.read("AEC_SPENERGY_VALUES")
+        except TransportError:
+            pass
         if self.source == "processed":
             self.selected = self.transport.read("AUDIO_MGR_SELECTED_AZIMUTHS")
         self._read_extra()
@@ -207,15 +235,51 @@ class DoaPoller:
             return degrees(self.selected[0])
         return degrees(self.azimuths[3])
 
+    def _servo_muted(self, now_mono: float) -> bool:
+        """Blank DoA updates while either pan or tilt motor is moving plus its ring-down tail."""
+        if self.mute_during_servo_s <= 0.0:
+            return False
+        servo = self.state.module("servo") or {}
+        tilt = self.state.module("tilt") or {}
+        pan_moving = bool(servo.get("holding")) and servo.get("servo_type") == "continuous"
+        if not pan_moving and servo.get("servo_type") == "positional" and servo.get("holding"):
+            target = servo.get("target_deg")
+            angle = servo.get("angle_deg")
+            pan_moving = target is not None and angle is not None and abs(target - angle) > 0.2
+        tilt_moving = bool(tilt.get("moving"))
+        if pan_moving or tilt_moving:
+            self.servo_mute_until = now_mono + self.mute_during_servo_s
+            return True
+        return now_mono < self.servo_mute_until
+
     def _snapshot(self, doa) -> dict:
         now = time.time()
+        now_mono = time.monotonic()
         doa_deg = int(doa[0]) % 360
         speech = bool(int(doa[1]))
         raw = self._source_angle(doa_deg)
-        live = raw is not None and (speech or not self.speech_only)
-        if live:
-            self.tracked = raw
-            self.tracked_at = now
+        servo_muted = self._servo_muted(now_mono)
+        peak_energy = max((num(e) or 0.0) for e in self.energy)
+        energy_ok = (not self.speech_only) or (self.min_speech_energy <= 0.0) or (peak_energy >= self.min_speech_energy)
+        raw_valid = (raw is not None) and (not servo_muted) and ((speech and energy_ok) or not self.speech_only)
+
+        self.recent_raw.append(raw if raw_valid else None)
+        live = False
+        if raw_valid and len(self.recent_raw) == self.confirm_polls and all(a is not None for a in self.recent_raw):
+            window = [float(a) for a in self.recent_raw if a is not None]
+            mean_deg = circular_mean_deg(window)
+            if max(abs(wrap180(a - mean_deg)) for a in window) <= CONFIRM_SPREAD_DEG:
+                live = True
+                if (
+                    self.tracked is None
+                    or self.tracked_at is None
+                    or (now - self.tracked_at) > FRESH_ACQUIRE_GAP_S
+                    or abs(wrap180(mean_deg - self.tracked)) > SNAP_JUMP_DEG
+                ):
+                    self.tracked = mean_deg
+                else:
+                    self.tracked = (self.tracked + self.smoothing * wrap180(mean_deg - self.tracked)) % 360.0
+                self.tracked_at = now
 
         beams = []
         for index, name in enumerate(BEAM_NAMES):
@@ -231,6 +295,7 @@ class DoaPoller:
             "transport": self.transport.name,
             "doa_deg": doa_deg,
             "speech": speech,
+            "servo_muted": servo_muted,
             "beams": beams,
             "selected_deg": [degrees(self.selected[0]), degrees(self.selected[1])],
             "tracking_source": self.source,
