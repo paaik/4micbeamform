@@ -13,7 +13,7 @@ from .transport import Transport, TransportError, open_transport
 
 log = logging.getLogger(__name__)
 
-CONFIRM_SPREAD_DEG = 20.0
+CONFIRM_SPREAD_DEG = 22.0
 FRESH_ACQUIRE_GAP_S = 0.75
 SNAP_JUMP_DEG = 30.0
 
@@ -141,9 +141,12 @@ class DoaPoller:
         self.device = device
         self.source = tracking["source"]
         self.speech_only = tracking["speech_only"]
+        self.track_drones = bool(tracking.get("track_drones", True))
+        self.drone_cnn_prob = float(tracking.get("drone_cnn_prob", 0.30))
+        self.drone_min_dbfs = float(tracking.get("drone_min_dbfs", -42.0))
         self.min_speech_energy = float(tracking.get("min_speech_energy", 0.0))
         self.smoothing = float(tracking.get("smoothing", 0.35))
-        self.mute_during_servo_s = float(tracking.get("mute_during_servo_s", 0.5))
+        self.mute_during_servo_s = float(tracking.get("mute_during_servo_s", 0.3))
         confirm_s = float(tracking.get("confirm_s", 0.2))
         self.confirm_polls = max(1, round(confirm_s * device["poll_hz"])) if confirm_s > 0 else 1
         self.recent_raw: collections.deque[float | None] = collections.deque(maxlen=self.confirm_polls)
@@ -228,12 +231,35 @@ class DoaPoller:
         except TransportError:
             self.info[key] = None
 
-    def _source_angle(self, doa_deg: int):
-        if self.source == "doa":
+    def _source_angle(self, doa_deg: int, source_override: str | None = None):
+        src = source_override or self.source
+        if src == "doa":
             return float(doa_deg)
-        if self.source == "processed":
+        if src == "processed":
             return degrees(self.selected[0])
+        if src == "free_beam":
+            return degrees(self.azimuths[2])
         return degrees(self.azimuths[3])
+
+    def _drone_active(self) -> bool:
+        """True when a drone or strong non-speech acoustic target is present."""
+        if not self.track_drones:
+            return False
+        tilt = self.state.module("tilt") or {}
+        if tilt.get("mode") == "track":
+            return True
+        acoustic = self.state.module("acoustic") or {}
+        if not acoustic.get("ready"):
+            return False
+        if acoustic.get("detected") or acoustic.get("cnn_detected") or acoustic.get("bpf_detected") or acoustic.get("comb_active"):
+            return True
+        prob = acoustic.get("cnn_drone_prob")
+        if prob is not None and float(prob) >= self.drone_cnn_prob:
+            return True
+        level = acoustic.get("level_dbfs")
+        if self.drone_min_dbfs < 0.0 and level is not None and float(level) >= self.drone_min_dbfs:
+            return True
+        return False
 
     def _servo_muted(self, now_mono: float) -> bool:
         """Blank DoA updates while either pan or tilt motor is moving plus its ring-down tail."""
@@ -257,18 +283,47 @@ class DoaPoller:
         now_mono = time.monotonic()
         doa_deg = int(doa[0]) % 360
         speech = bool(int(doa[1]))
-        raw = self._source_angle(doa_deg)
         servo_muted = self._servo_muted(now_mono)
         peak_energy = max((num(e) or 0.0) for e in self.energy)
-        energy_ok = (not self.speech_only) or (self.min_speech_energy <= 0.0) or (peak_energy >= self.min_speech_energy)
-        raw_valid = (raw is not None) and (not servo_muted) and ((speech and energy_ok) or not self.speech_only)
+        speech_active = speech and (self.min_speech_energy <= 0.0 or peak_energy >= self.min_speech_energy)
+        drone_active = self._drone_active()
+
+        # XVF3800's auto_beam (index 3) and speech VAD intentionally ignore steady non-speech
+        # propeller hum and stay frozen on the last human speaker. Switch to the free-running
+        # spatial beam (index 2) whenever a drone/loud non-speech source is active.
+        if servo_muted:
+            raw = self._source_angle(doa_deg)
+            raw_valid = False
+            active_mode = "servo_muted"
+        elif speech_active:
+            raw = self._source_angle(doa_deg)
+            raw_valid = raw is not None
+            active_mode = "speech"
+        elif drone_active:
+            raw = self._source_angle(doa_deg, source_override="free_beam")
+            raw_valid = raw is not None
+            active_mode = "drone"
+        elif not self.speech_only:
+            raw = self._source_angle(doa_deg)
+            raw_valid = raw is not None
+            active_mode = "continuous"
+        else:
+            raw = self._source_angle(doa_deg)
+            raw_valid = False
+            active_mode = "idle"
 
         self.recent_raw.append(raw if raw_valid else None)
+        valid_angles = [float(a) for a in self.recent_raw if a is not None]
+        needed_hits = max(1, self.confirm_polls - 1) if self.confirm_polls >= 4 else self.confirm_polls
         live = False
-        if raw_valid and len(self.recent_raw) == self.confirm_polls and all(a is not None for a in self.recent_raw):
-            window = [float(a) for a in self.recent_raw if a is not None]
-            mean_deg = circular_mean_deg(window)
-            if max(abs(wrap180(a - mean_deg)) for a in window) <= CONFIRM_SPREAD_DEG:
+        if raw_valid and len(valid_angles) >= needed_hits:
+            best_cluster: list[float] = []
+            for anchor in valid_angles:
+                cluster = [b for b in valid_angles if abs(wrap180(b - anchor)) <= CONFIRM_SPREAD_DEG]
+                if len(cluster) > len(best_cluster):
+                    best_cluster = cluster
+            if len(best_cluster) >= needed_hits:
+                mean_deg = circular_mean_deg(best_cluster)
                 live = True
                 if (
                     self.tracked is None
@@ -296,6 +351,7 @@ class DoaPoller:
             "doa_deg": doa_deg,
             "speech": speech,
             "servo_muted": servo_muted,
+            "tracking_mode": active_mode,
             "beams": beams,
             "selected_deg": [degrees(self.selected[0]), degrees(self.selected[1])],
             "tracking_source": self.source,

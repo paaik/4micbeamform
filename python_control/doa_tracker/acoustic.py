@@ -488,6 +488,7 @@ class AcousticModule:
         self.last_status = now
         tracker = self.analyzer.tracker if self.analyzer is not None and self.stream is not None else None
         bpf_detected = bool(tracker and tracker.detected)
+        comb_active = bool(tracker and tracker.window and tracker.window[-1] is not None)
         last = tracker.last if tracker else None
         bpf = tracker.bpf_hz if bpf_detected else None
         cnn_res = self.cnn_result if self.stream is not None else None
@@ -503,6 +504,7 @@ class AcousticModule:
             "level_db_spl": None if level is None or not offset else round(level + offset, 1),
             "detected": bool(cnn_detected or bpf_detected),
             "bpf_detected": bpf_detected,
+            "comb_active": comb_active,
             "bpf_hz": None if bpf is None else round(bpf, 1),
             "rpm": None if bpf is None else round(bpf * 60 / self.cfg["blades"]),
             "blades": self.cfg["blades"],

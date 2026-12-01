@@ -20,10 +20,13 @@ DEFAULTS = {
     "tracking": {
         "source": "auto_beam",
         "speech_only": True,
+        "track_drones": True,
+        "drone_cnn_prob": 0.30,
+        "drone_min_dbfs": -42.0,
         "min_speech_energy": 150000.0,
         "confirm_s": 0.2,
         "smoothing": 0.35,
-        "mute_during_servo_s": 0.5,
+        "mute_during_servo_s": 0.3,
     },
     "dashboard": {
         "enabled": True,
@@ -42,6 +45,8 @@ DEFAULTS = {
         "servo_type": "continuous",
         "stop_pulse_us": 1500,
         "spin_offset_us": 130,
+        "pos_turn_rate_dps": 115.0,
+        "neg_turn_rate_dps": 240.0,
         "turn_rate_dps": 240.0,
         "cw_speed_ratio": 1.0,
         "seam_hysteresis_deg": 10.0,
@@ -78,7 +83,7 @@ DEFAULTS = {
         "max_elevation_deg": 90.0,
         "scan_elevations": [0.0, 45.0, 90.0],
         "scan_dwell_s": 2.0,
-        "scan_speed_dps": 60.0,
+        "scan_speed_dps": 90.0,
         "max_speed_dps": 120.0,
         "deadband_deg": 2.0,
         "release_after_s": 0.3,
@@ -137,7 +142,8 @@ DEFAULTS = {
 
 CHOICES = {
     ("device", "transport"): ("auto", "usb", "i2c"),
-    ("tracking", "source"): ("auto_beam", "doa", "processed"),
+    ("tracking", "source"): ("auto_beam", "free_beam", "doa", "processed"),
+    ("tracking", "track_drones"): (True, False),
     ("servo", "backend"): ("auto", "hardware", "software"),
     ("servo", "servo_type"): ("continuous", "positional"),
     ("servo", "out_of_range"): ("park", "clamp", "mirror", "flip"),
@@ -162,6 +168,13 @@ def load(path: Path | str | None = None) -> dict:
                 if key not in settings[section]:
                     raise ValueError("Unknown setting {}.{} in {}".format(section, key, path))
                 settings[section][key] = value
+        servo_raw = data.get("servo") if isinstance(data.get("servo"), dict) else {}
+        if "turn_rate_dps" in servo_raw:
+            base_rate = float(settings["servo"]["turn_rate_dps"])
+            if "pos_turn_rate_dps" not in servo_raw:
+                settings["servo"]["pos_turn_rate_dps"] = base_rate
+            if "neg_turn_rate_dps" not in servo_raw:
+                settings["servo"]["neg_turn_rate_dps"] = base_rate * float(settings["servo"].get("cw_speed_ratio", 1.0))
     validate(settings)
     return settings
 
@@ -175,6 +188,10 @@ def validate(settings: dict) -> None:
     tracking = settings["tracking"]
     if tracking["min_speech_energy"] < 0:
         raise ValueError("tracking.min_speech_energy cannot be negative")
+    if not 0.0 < tracking["drone_cnn_prob"] <= 1.0:
+        raise ValueError("tracking.drone_cnn_prob must be in (0, 1]")
+    if not -140.0 <= tracking["drone_min_dbfs"] <= 0.0:
+        raise ValueError("tracking.drone_min_dbfs must be between -140 and 0 dBFS (0 disables level trigger)")
     if not 0.0 <= tracking["confirm_s"] <= 5.0:
         raise ValueError("tracking.confirm_s must be 0-5 seconds")
     if not 0.0 < tracking["smoothing"] <= 1.0:
@@ -204,6 +221,10 @@ def validate(settings: dict) -> None:
             raise ValueError("servo.spin_offset_us must be 20-500 us")
         if not 10.0 <= pan["turn_rate_dps"] <= 1000.0:
             raise ValueError("servo.turn_rate_dps must be 10-1000 degrees/second")
+        if not 10.0 <= pan["pos_turn_rate_dps"] <= 1000.0:
+            raise ValueError("servo.pos_turn_rate_dps must be 10-1000 degrees/second")
+        if not 10.0 <= pan["neg_turn_rate_dps"] <= 1000.0:
+            raise ValueError("servo.neg_turn_rate_dps must be 10-1000 degrees/second")
         if not 0.5 <= pan["cw_speed_ratio"] <= 2.0:
             raise ValueError("servo.cw_speed_ratio must be 0.5-2.0")
         if not 0.0 <= pan["seam_hysteresis_deg"] <= 45.0:

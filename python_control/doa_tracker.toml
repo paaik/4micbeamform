@@ -13,20 +13,26 @@ i2c_address = 0x2C
 poll_hz = 20.0
 
 [tracking]
-# "auto_beam" - azimuth of the beam the XVF3800 auto-selects for output (AEC_AZIMUTH_VALUES[3])
+# "auto_beam" - azimuth of the beam the XVF3800 auto-selects for speech (AEC_AZIMUTH_VALUES[3])
+# "free_beam" - free-running spatial beam (AEC_AZIMUTH_VALUES[2]); tracks any sound including drones
 # "doa"       - DOA_VALUE, the whole-degree heading the LED ring shows
 # "processed" - speech-weighted DoA from AUDIO_MGR_SELECTED_AZIMUTHS
 source = "auto_beam"
-# Only follow the source while the XVF3800 reports speech; otherwise hold the last heading.
+# Hold heading in a quiet room unless speech or a drone is active.
 speech_only = true
-# Reject weak false VAD triggers (servo buzz / room murmur ~7e4; real speech/sound is ~5e5-5e6+).
+# Automatically switch to the XVF3800's free-running beam (AEC_AZIMUTH_VALUES[2]) whenever a drone
+# is heard/seen (XVF3800's speech VAD ignores steady propeller hum and freezes auto_beam).
+track_drones = true
+drone_cnn_prob = 0.30      # unlock drone beam tracking when CNN drone probability >= this
+drone_min_dbfs = -42.0     # unlock drone beam tracking when USB mic level >= this dBFS (0 = off)
+# Reject weak false VAD triggers (servo buzz / room murmur ~7e4; real speech is ~5e5-5e6+).
 min_speech_energy = 150000.0
-# Require a consistent direction for this long before updating tracked_deg (ignores brief clicks).
+# Require a consistent direction (3 of 4 polls) before updating tracked_deg.
 confirm_s = 0.2
 # Circular smoothing (0 < smoothing <= 1) while following a continuous sound.
 smoothing = 0.35
 # Ignore beamformer updates while either pan or tilt servo moves + this decay tail (seconds).
-mute_during_servo_s = 0.5
+mute_during_servo_s = 0.3
 
 [dashboard]
 enabled = true
@@ -51,10 +57,13 @@ enabled = true
 gpio = 12                  # header pin 32; RP1 hardware PWM0 channel 0
 backend = "auto"           # "hardware" (sysfs PWM), "software" (lgpio), "auto"
 servo_type = "continuous"  # "continuous" (360° SG90) or "positional" (180° SG90)
-stop_pulse_us = 1500       # neutral pulse for continuous servo
-spin_offset_us = 130       # pulse offset while turning (1630 us CCW, 1370 us CW)
-turn_rate_dps = 240.0      # calibrated deg/s at spin_offset_us: raise if 180° turns >180°, lower if <180°
-cw_speed_ratio = 1.0       # adjust slightly (e.g. 1.03 or 0.97) if CW and CCW speeds differ
+stop_pulse_us = 1500       # nominal centre; internal SG90 resistor offset makes +shaft and -shaft speeds differ
+spin_offset_us = 130       # pulse offset while turning (1630 us for +shaft, 1370 us for -shaft)
+# Independent speeds (deg/s) for the two spin directions:
+#   pos_turn_rate_dps: 0° -> 90° -> 180° (+shaft). Lower = pulses longer = turns further; higher = turns less.
+#   neg_turn_rate_dps: 360° -> 270° -> 180° (-shaft). Lower = pulses longer = turns further; higher = turns less.
+pos_turn_rate_dps = 115.0
+neg_turn_rate_dps = 240.0
 seam_hysteresis_deg = 10.0 # extra margin at 180° (max twist ±190°) so targets near 180° don't thrash
 center_azimuth_deg = 0.0   # array azimuth the camera faces at startup (shaft 0°)
 direction = 1              # -1 if CCW/CW pan direction is reversed
@@ -93,7 +102,7 @@ max_elevation_deg = 90.0   # zenith (straight up)
 start_elevation_deg = 0.0  # start level (0°)
 scan_elevations = [0.0, 45.0, 90.0]
 scan_dwell_s = 2.0         # pause at each scan stop for silent listening + sharp frames
-scan_speed_dps = 60.0      # tilt speed while scanning
+scan_speed_dps = 90.0      # tilt speed while scanning (45° step in 0.5 s)
 max_speed_dps = 120.0      # tilt speed while following a drone
 deadband_deg = 2.0         # ignore elevation changes smaller than this while following
 release_after_s = 0.3      # turn off tilt PWM once settled so the SG90 doesn't buzz near the mics (0 = keep holding)

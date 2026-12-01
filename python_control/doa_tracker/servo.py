@@ -142,9 +142,14 @@ def pan_spin_pulse_us(turning_ccw: bool, servo: dict) -> float:
     return float(servo["stop_pulse_us"]) + float(servo["direction"]) * sign * float(servo["spin_offset_us"])
 
 
-def pan_turn_rate_dps(turning_ccw: bool, servo: dict) -> float:
-    base = float(servo["turn_rate_dps"])
-    return base if turning_ccw else base * float(servo.get("cw_speed_ratio", 1.0))
+def pan_turn_rate_dps(turning_pos: bool, servo: dict) -> float:
+    """Calibrated angular speed (deg/s) for +shaft (0->90->180) vs -shaft (360->270->180)."""
+    if turning_pos:
+        return float(servo.get("pos_turn_rate_dps") or servo["turn_rate_dps"])
+    return float(
+        servo.get("neg_turn_rate_dps")
+        or (float(servo["turn_rate_dps"]) * float(servo.get("cw_speed_ratio", 1.0)))
+    )
 
 
 def max_pan_spin_seconds(servo: dict) -> float:
@@ -327,8 +332,9 @@ def pan_test(servo: dict) -> int:
     if servo.get("servo_type", "continuous") == "continuous":
         shaft = 0.0
         log.info(
-            "Pan servo on GPIO%d via %s (continuous cable-safe ±180° mode: %.0f°/s at %d±%d us)",
-            servo["gpio"], driver.name, servo["turn_rate_dps"],
+            "Pan servo on GPIO%d via %s (continuous ±180° mode: +shaft %.0f°/s, -shaft %.0f°/s at %d±%d us)",
+            servo["gpio"], driver.name,
+            pan_turn_rate_dps(True, servo), pan_turn_rate_dps(False, servo),
             servo["stop_pulse_us"], servo["spin_offset_us"],
         )
         try:
@@ -342,9 +348,9 @@ def pan_test(servo: dict) -> int:
                     ccw = delta > 0
                     pulse = pan_spin_pulse_us(ccw, servo)
                     est_s = abs(delta) / pan_turn_rate_dps(ccw, servo)
-                    log.info("turning %s %+6.1f° -> shaft %+6.1f° (azimuth %5.1f°)  pulse %4.0f us for %.2f s",
-                             "CCW" if ccw else "CW ", delta, goal,
-                             shaft_to_azimuth(goal, servo), pulse, est_s)
+                    log.info("turning %s %+6.1f° -> shaft %+6.1f° (azimuth %5.1f°)  pulse %4.0f us for %.2f s (%.0f°/s)",
+                             "+shaft (pos_turn_rate_dps)" if ccw else "-shaft (neg_turn_rate_dps)", delta, goal,
+                             shaft_to_azimuth(goal, servo), pulse, est_s, pan_turn_rate_dps(ccw, servo))
                     shaft = move_pan_continuous_blocking(driver, shaft, goal, servo)
                 log.info("shaft %+6.1f°  azimuth %5.1f°  pulse    0 us  stopped",
                          shaft, shaft_to_azimuth(shaft, servo))
@@ -468,9 +474,10 @@ class ServoController:
                      self.cfg["camera_forward_cm"], self.cfg["camera_right_cm"], self.cfg["sound_range_m"])
         if self.continuous:
             log.info(
-                "Pan servo on GPIO%d via %s (continuous cable-safe ±180° around %.0f°, %.0f°/s at %d±%d us)",
+                "Pan servo on GPIO%d via %s (continuous ±180° around %.0f°: +shaft %.0f°/s, -shaft %.0f°/s at %d±%d us)",
                 self.cfg["gpio"], self.driver.name, self.cfg["center_azimuth_deg"],
-                self.cfg["turn_rate_dps"], self.cfg["stop_pulse_us"], self.cfg["spin_offset_us"],
+                pan_turn_rate_dps(True, self.cfg), pan_turn_rate_dps(False, self.cfg),
+                self.cfg["stop_pulse_us"], self.cfg["spin_offset_us"],
             )
             try:
                 self.driver.release()
