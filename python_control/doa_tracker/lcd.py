@@ -76,17 +76,31 @@ def frame_key(snapshot: dict):
         servo.get("end"),
         servo.get("source"),
         elevation_text(snapshot),
-        drone_text(snapshot),
+        drone_status(snapshot),
         (snapshot.get("error") or "")[:30],
     )
 
 
-def drone_text(snapshot: dict):
-    """"DRONE 375Hz" while the measurement mic hears a blade-pass signature, else None."""
+def drone_status(snapshot: dict) -> tuple[str, str]:
+    """Top-left (label, colour) showing the live CNN / BPF drone verdict on the LCD."""
     acoustic = snapshot.get("modules", {}).get("acoustic") or {}
-    if not acoustic.get("detected") or acoustic.get("bpf_hz") is None:
-        return None
-    return "DRONE {:.0f}Hz".format(acoustic["bpf_hz"])
+    if acoustic.get("cnn_detected"):
+        prob = acoustic.get("cnn_drone_prob")
+        if prob is None:
+            prob = acoustic.get("cnn_confidence") or 0.0
+        return "DRONE {}%".format(min(99, round(prob * 100))), BAD
+    if acoustic.get("bpf_detected") or (acoustic.get("detected") and acoustic.get("bpf_hz") is not None):
+        if acoustic.get("bpf_hz") is not None:
+            return "DRONE {:.0f}Hz".format(acoustic["bpf_hz"]), BAD
+    if acoustic.get("ready") and acoustic.get("cnn_label") is not None:
+        return "NO DRONE", OK
+    return "AZIMUTH", MUTED
+
+
+def drone_text(snapshot: dict):
+    """Compatibility helper returning the active drone alert text, or None when clear."""
+    label, color = drone_status(snapshot)
+    return label if color == BAD else None
 
 
 def elevation_text(snapshot: dict):
@@ -108,9 +122,10 @@ def render(snapshot: dict, width: int, height: int, fonts: dict):
     speech = bool(snapshot.get("speech"))
     live = bool(snapshot.get("tracking_live"))
     servo = snapshot.get("modules", {}).get("servo") or {}
+    acoustic = snapshot.get("modules", {}).get("acoustic") or {}
 
-    drone = drone_text(snapshot)
-    draw.text((14, 10), drone or "AZIMUTH", font=fonts["small"], fill=BAD if drone else MUTED)
+    header, header_color = drone_status(snapshot)
+    draw.text((10, 10), header, font=fonts["small"], fill=header_color)
     status = BAD if not ok else (SPEECH if speech else OK)
     draw.ellipse((width - 26, 12, width - 12, 26), fill=status)
     elevation = elevation_text(snapshot)
@@ -149,14 +164,27 @@ def render(snapshot: dict, width: int, height: int, fonts: dict):
     if not ok:
         footer, color = (snapshot.get("error") or "No reSpeaker")[:30], BAD
     else:
-        parts = ["speech" if speech else "quiet"]
+        cnn_drone = bool(acoustic.get("cnn_detected"))
+        if cnn_drone:
+            prob = acoustic.get("cnn_drone_prob")
+            if prob is None:
+                prob = acoustic.get("cnn_confidence") or 0.0
+            parts = ["CNN drone {}%".format(min(99, round(prob * 100)))]
+        elif acoustic.get("ready") and acoustic.get("cnn_label") is not None and not speech:
+            parts = ["no drone"]
+        else:
+            parts = ["speech" if speech else "quiet"]
         if servo.get("backend"):
             if servo.get("end") == "parked":
                 parts.append("servo parked")
+            elif servo.get("servo_type") == "continuous":
+                ang = round(servo.get("angle_deg") or 0)
+                parts.append("pan {:+d}°{}".format(ang, " cam" if servo.get("source") == "camera" else "") if ang else
+                             "pan 0°{}".format(" cam" if servo.get("source") == "camera" else ""))
             else:
                 parts.append("servo {:.0f}°{}".format(servo.get("angle_deg", 0), {
                     "rear": " rear", "front": " cam" if servo.get("source") == "camera" else ""}[servo.get("end", "front")]))
-        footer, color = "  ·  ".join(parts), MUTED
+        footer, color = "  ·  ".join(parts), BAD if cnn_drone else MUTED
     centered_text(draw, cx, height - 22, footer, fonts["small"], color)
     return image
 

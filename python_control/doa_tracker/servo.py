@@ -1,8 +1,22 @@
-"""Turn a TowerPro SG90 so its horn points toward the tracked azimuth.
+"""Drive the pan servo toward the tracked azimuth (or locked camera drone).
+
+Supports two pan motor types (`[servo] servo_type` in `doa_tracker.toml`):
+
+- `"continuous"` (default): 360° continuous-rotation SG90, giving full 360° compass
+  coverage while protecting the camera ribbon cable. Tracks an unwrapped shaft angle
+  relative to `center_azimuth_deg` (0°):
+    * CCW branch:  0° -> +90° -> +180°  (azimuths 0° -> 90° -> 180°)
+    * CW branch:   0° -> -90° -> -180°  (azimuths 0° -> 270° -> 180°)
+  Crossing 0° (e.g. 350° <-> 10°) moves smoothly across 0° (-10° <-> +10°). Crossing
+  past 180° beyond `seam_hysteresis_deg` unwinds back through 0° so the shaft never
+  exceeds ~half a turn in either direction and never tangles the cable. Parks back at
+  0° on clean shutdown.
+- `"positional"`: standard 180° SG90 covering `center_azimuth_deg ± 90°` with `out_of_range`
+  handling ("park", "clamp", "mirror", "flip").
 
 Hardware PWM comes from the Raspberry Pi 5 RP1 PWM0 block through sysfs, which
-needs `dtoverlay=pwm,pin=<gpio>,func=4` in /boot/firmware/config.txt. lgpio's
-software-timed pulses are the fallback; they work, but the horn jitters more.
+needs `dtoverlay=pwm-2chan,pin=12,func=4,pin2=13,func2=4` in /boot/firmware/config.txt.
+lgpio's software-timed pulses are the fallback.
 """
 
 from __future__ import annotations
@@ -26,6 +40,7 @@ CHANNEL_FILES = ("period", "duty_cycle", "enable", "polarity")
 UPDATE_HZ = 50.0
 REOPEN_S = 5.0
 EDGE_HYSTERESIS_DEG = 10.0
+PAN_STOP_TOL_DEG = 0.3
 
 
 class ServoError(Exception):
@@ -57,13 +72,7 @@ def camera_look_azimuth(azimuth: float, servo: dict) -> float:
 
 
 def aim(azimuth: float, servo: dict, end: str = "front") -> tuple[float, str]:
-    """Servo angle (0-180, 90 = centre) for an array azimuth, and the horn state: "front", "rear" or "parked".
-
-    `end` is the current state. "flip" swaps ends and "park" parks only once the
-    source is EDGE_HYSTERESIS_DEG past the edge of the front end's reach (and
-    "park" resumes as soon as it is back within reach), so a source near the
-    edge doesn't make the horn swing back and forth.
-    """
+    """Servo angle (0-180, 90 = centre) for a positional pan servo, and horn state."""
     relative = wrap180(azimuth - servo["center_azimuth_deg"])
     mode = servo["out_of_range"]
     limit = 90.0 + EDGE_HYSTERESIS_DEG
@@ -97,6 +106,78 @@ def pointing_azimuth(angle: float, servo: dict, rear: bool = False) -> float:
 def pulse_us(angle: float, servo: dict) -> float:
     span = servo["max_pulse_us"] - servo["min_pulse_us"]
     return servo["min_pulse_us"] + span * max(0.0, min(180.0, angle)) / 180.0
+
+
+def pan_twist_limit_deg(servo: dict) -> float:
+    """Maximum shaft twist from 0° in either direction (180° + seam hysteresis)."""
+    return 180.0 + float(servo.get("seam_hysteresis_deg", 10.0))
+
+
+def unwrap_pan_shaft(azimuth: float, current_shaft: float, servo: dict) -> float:
+    """Map compass `azimuth` (0-360°) to a cable-safe shaft angle in [-limit, +limit].
+
+    * +shaft turns CCW: 0° -> +90° (az 90°) -> +180° (az 180°).
+    * -shaft turns CW:  0° -> -90° (az 270°) -> -180° (az 180°).
+    * Crossing 0° (350° <-> 10°) moves directly across 0° (-10° <-> +10°).
+    * Crossing past 180° beyond `seam_hysteresis_deg` unwinds back through 0° so the
+      camera cable never twists past ~half a turn or loops multiple revolutions.
+    """
+    rel = wrap180(azimuth - servo["center_azimuth_deg"])
+    limit = pan_twist_limit_deg(servo)
+    ordered = (rel + 360.0, rel, rel - 360.0) if current_shaft >= 0.0 else (rel - 360.0, rel, rel + 360.0)
+    candidates = [c for c in ordered if -limit <= c <= limit]
+    if not candidates:
+        return max(-180.0, min(180.0, rel))
+    return min(candidates, key=lambda c: abs(c - current_shaft))
+
+
+def shaft_to_azimuth(shaft_deg: float, servo: dict) -> float:
+    return (servo["center_azimuth_deg"] + shaft_deg) % 360.0
+
+
+def pan_spin_pulse_us(turning_ccw: bool, servo: dict) -> float:
+    """PWM pulse width (us) to rotate a continuous-rotation pan servo CCW (+) or CW (-)."""
+    sign = 1.0 if turning_ccw else -1.0
+    return float(servo["stop_pulse_us"]) + float(servo["direction"]) * sign * float(servo["spin_offset_us"])
+
+
+def pan_turn_rate_dps(turning_ccw: bool, servo: dict) -> float:
+    base = float(servo["turn_rate_dps"])
+    return base if turning_ccw else base * float(servo.get("cw_speed_ratio", 1.0))
+
+
+def max_pan_spin_seconds(servo: dict) -> float:
+    span = 2.0 * pan_twist_limit_deg(servo)
+    slowest = max(10.0, min(pan_turn_rate_dps(True, servo), pan_turn_rate_dps(False, servo)))
+    return span / slowest + 0.1
+
+
+def move_pan_continuous_blocking(driver, current_shaft: float, goal_shaft: float, servo: dict) -> float:
+    """Turn a continuous-rotation pan servo from `current_shaft` to `goal_shaft` and release PWM."""
+    limit = pan_twist_limit_deg(servo)
+    goal = max(-limit, min(limit, goal_shaft))
+    delta = goal - current_shaft
+    if abs(delta) <= PAN_STOP_TOL_DEG:
+        driver.release()
+        return current_shaft
+    turning_ccw = delta > 0
+    rate = pan_turn_rate_dps(turning_ccw, servo)
+    duration = min(abs(delta) / rate, max_pan_spin_seconds(servo))
+    pulse = pan_spin_pulse_us(turning_ccw, servo)
+    t0 = time.monotonic()
+    deadline = t0 + duration
+    driver.pulse(pulse)
+    try:
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(1.0 / UPDATE_HZ, rem))
+    finally:
+        driver.release()
+    actual_dt = max(0.0, time.monotonic() - t0)
+    sign = 1.0 if turning_ccw else -1.0
+    return current_shaft + sign * rate * actual_dt
 
 
 def find_pwm_chip() -> Path | None:
@@ -225,9 +306,9 @@ def prepare_hardware(servos: list[dict], group: str) -> int:
     return 0
 
 
-# Azimuths for the pan test, unwrapped so the sign gives the direction: counter-clockwise
-# 0 -> 90 -> 180, then clockwise 180 -> 90 -> 0 -> 270 (-90) -> 180 (-180).
+# Azimuths for the pan test: CCW 0 -> +90 -> +180 -> +90 -> 0, then CW 0 -> -90 (270) -> -180 (180) -> -90 -> 0.
 PAN_TEST_PATH = (0.0, 90.0, 180.0, 90.0, 0.0, -90.0, -180.0)
+PAN_CONTINUOUS_TEST_SHAFTS = (90.0, 180.0, 90.0, 0.0, -90.0, -180.0, -90.0, 0.0)
 PAN_TEST_DPS = 30.0
 PAN_TEST_PAUSE_S = 1.0
 
@@ -240,8 +321,44 @@ END_CHANGES = {
 
 
 def pan_test(servo: dict) -> int:
-    """Turn slowly through PAN_TEST_PATH, aiming like the tracker does (end swaps, parking)."""
+    """Test the pan servo across CCW 0->90->180->0 and CW 0->270->180->0."""
     driver = open_driver(servo)
+    if servo.get("servo_type", "positional") == "continuous":
+        shaft = 0.0
+        log.info(
+            "Pan servo on GPIO%d via %s (continuous cable-safe ±180° mode: %.0f°/s at %d±%d us)",
+            servo["gpio"], driver.name, servo["turn_rate_dps"],
+            servo["stop_pulse_us"], servo["spin_offset_us"],
+        )
+        try:
+            driver.release()
+            log.info("shaft %+6.1f°  azimuth %5.1f°  pulse    0 us  start (facing %.0f°, stopped)",
+                     shaft, shaft_to_azimuth(shaft, servo), servo["center_azimuth_deg"])
+            time.sleep(PAN_TEST_PAUSE_S)
+            for goal in PAN_CONTINUOUS_TEST_SHAFTS:
+                delta = goal - shaft
+                if abs(delta) > PAN_STOP_TOL_DEG:
+                    ccw = delta > 0
+                    pulse = pan_spin_pulse_us(ccw, servo)
+                    est_s = abs(delta) / pan_turn_rate_dps(ccw, servo)
+                    log.info("turning %s %+6.1f° -> shaft %+6.1f° (azimuth %5.1f°)  pulse %4.0f us for %.2f s",
+                             "CCW" if ccw else "CW ", delta, goal,
+                             shaft_to_azimuth(goal, servo), pulse, est_s)
+                    shaft = move_pan_continuous_blocking(driver, shaft, goal, servo)
+                log.info("shaft %+6.1f°  azimuth %5.1f°  pulse    0 us  stopped",
+                         shaft, shaft_to_azimuth(shaft, servo))
+                time.sleep(PAN_TEST_PAUSE_S)
+        finally:
+            try:
+                if abs(shaft) > 1.0:
+                    log.info("Unwinding pan servo from %+.1f° back to 0.0°", shaft)
+                    move_pan_continuous_blocking(driver, shaft, 0.0, servo)
+                driver.release()
+            except Exception:
+                pass
+            driver.close()
+        return 0
+
     log.info("Servo on GPIO%d via %s; turning at %.0f°/s, out_of_range = %s",
              servo["gpio"], driver.name, PAN_TEST_DPS, servo["out_of_range"])
     step = PAN_TEST_DPS / UPDATE_HZ
@@ -276,8 +393,6 @@ def sweep(servo: dict, positions: list[tuple[float, str]]) -> int:
     driver = open_driver(servo)
     speed = 20.0
     log.info("Servo on GPIO%d via %s, moving at %.0f°/s", servo["gpio"], driver.name, speed)
-    # Start at the level pose (1500 us on this kit). The first goal can be the
-    # end of travel, and an instant jump there drives the plate into the bracket.
     angle = float(servo.get("level_servo_deg", positions[0][0]))
     try:
         driver.pulse(pulse_us(angle, servo))
@@ -301,9 +416,15 @@ class ServoController:
     def __init__(self, servo: dict, state):
         self.cfg = servo
         self.state = state
+        self.continuous = servo.get("servo_type", "positional") == "continuous"
         self.driver = None
         self.angle = 90.0
         self.target = 90.0
+        self.shaft_deg = 0.0
+        self.target_shaft = 0.0
+        self.spin_dir = 0
+        self.spin_t = None
+        self.spin_started_at = None
         self.end = "front"
         self.source = "sound"
         self.holding = False
@@ -318,10 +439,10 @@ class ServoController:
                 now = time.monotonic()
                 if self.driver is None and now - self.last_attempt >= REOPEN_S:
                     self._open(now)
-                self._step(now - last)
+                wait_s = self._step(now, now - last)
                 last = now
                 self._report()
-                stop.wait(1.0 / UPDATE_HZ)
+                stop.wait(wait_s)
         finally:
             self._close()
 
@@ -335,12 +456,27 @@ class ServoController:
             self.error = str(exc)
             return
         self.error = None
-        log.info("Servo on GPIO%d via %s", self.cfg["gpio"], self.driver.name)
+        self.spin_dir = 0
+        self.spin_t = None
+        self.spin_started_at = None
         if self.cfg["camera_forward_cm"] or self.cfg["camera_right_cm"]:
             log.info("Camera is %.1f cm forward and %.1f cm toward 270° of the array centre; "
                      "sound bearings are aimed for a source %.1f m away",
                      self.cfg["camera_forward_cm"], self.cfg["camera_right_cm"], self.cfg["sound_range_m"])
-        self._send()
+        if self.continuous:
+            log.info(
+                "Pan servo on GPIO%d via %s (continuous cable-safe ±180° around %.0f°, %.0f°/s at %d±%d us)",
+                self.cfg["gpio"], self.driver.name, self.cfg["center_azimuth_deg"],
+                self.cfg["turn_rate_dps"], self.cfg["stop_pulse_us"], self.cfg["spin_offset_us"],
+            )
+            try:
+                self.driver.release()
+                self.holding = False
+            except OSError as exc:
+                self._lost(exc)
+        else:
+            log.info("Servo on GPIO%d via %s", self.cfg["gpio"], self.driver.name)
+            self._send_positional()
 
     def _goal_azimuth(self):
         """The camera's drone azimuth while the tilt is locked on (camera_assist), else the sound direction."""
@@ -354,22 +490,35 @@ class ServoController:
             return None, "sound"
         return camera_look_azimuth(tracked, self.cfg), "sound"
 
-    def _step(self, elapsed: float) -> None:
+    def _step(self, now: float, elapsed: float) -> float:
+        if self.continuous and self.driver is not None:
+            self._integrate_spin(now)
+
         azimuth, source = self._goal_azimuth()
         if source != self.source:
             log.info("Pan servo now following the %s", "drone in the camera image" if source == "camera" else "sound")
             self.source = source
+
+        if self.continuous:
+            if azimuth is not None:
+                goal = unwrap_pan_shaft(azimuth, self.shaft_deg, self.cfg)
+                if abs(goal - self.shaft_deg) >= self.cfg["deadband_deg"]:
+                    self.target_shaft = goal
+            if self.driver is None:
+                return 1.0 / UPDATE_HZ
+            return self._step_continuous()
+
         if azimuth is not None:
             goal, end = aim(azimuth, self.cfg, self.end)
             if end != self.end or abs(goal - self.target) >= self.cfg["deadband_deg"]:
                 self.target, self.end = goal, end
         if self.driver is None:
-            return
+            return 1.0 / UPDATE_HZ
         delta = self.target - self.angle
         if abs(delta) > 0.05:
-            step = self.cfg["max_speed_dps"] * elapsed
+            step = self.cfg["max_speed_dps"] * min(elapsed, 0.1)
             self.angle += max(-step, min(step, delta))
-            self._send()
+            self._send_positional()
         elif (self.holding and self.cfg["release_after_s"] > 0
               and time.monotonic() - self.last_move > self.cfg["release_after_s"]):
             try:
@@ -377,8 +526,81 @@ class ServoController:
                 self.holding = False
             except OSError as exc:
                 self._lost(exc)
+        return 1.0 / UPDATE_HZ
 
-    def _send(self) -> None:
+    def _integrate_spin(self, now: float) -> None:
+        if self.spin_dir == 0 or self.spin_t is None:
+            return
+        dt = max(0.0, min(now - self.spin_t, 0.25))
+        self.spin_t = now
+        rate = pan_turn_rate_dps(self.spin_dir > 0, self.cfg)
+        self.shaft_deg += self.spin_dir * rate * dt
+
+    def _stop_motor(self) -> None:
+        if self.driver is None:
+            self.spin_dir = 0
+            self.spin_t = None
+            self.spin_started_at = None
+            self.holding = False
+            return
+        self._integrate_spin(time.monotonic())
+        try:
+            self.driver.release()
+        except OSError as exc:
+            self._lost(exc)
+            return
+        self.spin_dir = 0
+        self.spin_t = None
+        self.spin_started_at = None
+        self.holding = False
+
+    def _start_spin(self, want_dir: int) -> None:
+        pulse = pan_spin_pulse_us(want_dir > 0, self.cfg)
+        try:
+            self.driver.pulse(pulse)
+        except OSError as exc:
+            self._lost(exc)
+            return
+        t = time.monotonic()
+        self.spin_dir = want_dir
+        self.spin_t = t
+        self.spin_started_at = t
+        self.holding = True
+        self.last_move = t
+
+    def _step_continuous(self) -> float:
+        limit = pan_twist_limit_deg(self.cfg)
+        self.target_shaft = max(-limit, min(limit, self.target_shaft))
+        delta = self.target_shaft - self.shaft_deg
+        settle = max(2.5, float(self.cfg["deadband_deg"]))
+        at_limit = (delta > 0 and self.shaft_deg >= limit - 1e-3) or (delta < 0 and self.shaft_deg <= -limit + 1e-3)
+
+        if self.spin_dir != 0:
+            timed_out = (
+                self.spin_started_at is not None
+                and (time.monotonic() - self.spin_started_at) >= max_pan_spin_seconds(self.cfg)
+            )
+            crossed = delta * self.spin_dir <= 0
+            if abs(delta) <= PAN_STOP_TOL_DEG or (crossed and abs(delta) <= settle) or at_limit or timed_out:
+                self._stop_motor()
+                return 1.0 / UPDATE_HZ
+            want_dir = 1 if delta > 0 else -1
+            if want_dir != self.spin_dir:
+                self._start_spin(want_dir)
+                if self.driver is None:
+                    return 1.0 / UPDATE_HZ
+        else:
+            if abs(delta) <= settle or at_limit:
+                return 1.0 / UPDATE_HZ
+            self._start_spin(1 if delta > 0 else -1)
+            if self.driver is None:
+                return 1.0 / UPDATE_HZ
+
+        rate = pan_turn_rate_dps(self.spin_dir > 0, self.cfg)
+        rem_s = abs(self.target_shaft - self.shaft_deg) / rate
+        return max(0.002, min(1.0 / UPDATE_HZ, rem_s))
+
+    def _send_positional(self) -> None:
         try:
             self.driver.pulse(pulse_us(self.angle, self.cfg))
         except OSError as exc:
@@ -390,9 +612,9 @@ class ServoController:
     def _lost(self, exc: Exception) -> None:
         log.warning("Servo output failed: %s", exc)
         self.error = str(exc)
-        self._close()
-
-    def _close(self) -> None:
+        self.spin_dir = 0
+        self.spin_t = None
+        self.spin_started_at = None
         if self.driver is not None:
             try:
                 self.driver.close()
@@ -401,11 +623,49 @@ class ServoController:
             self.driver = None
             self.holding = False
 
+    def _close(self) -> None:
+        if self.driver is not None:
+            try:
+                if self.continuous:
+                    self._integrate_spin(time.monotonic())
+                    self.driver.release()
+                    if abs(self.shaft_deg) > 1.0:
+                        log.info("Unwinding pan servo from %+.1f° back to 0.0°", self.shaft_deg)
+                        self.shaft_deg = move_pan_continuous_blocking(self.driver, self.shaft_deg, 0.0, self.cfg)
+                    self.driver.release()
+            except Exception:
+                pass
+            try:
+                self.driver.close()
+            except Exception:
+                pass
+            self.driver = None
+            self.holding = False
+            self.spin_dir = 0
+            self.spin_t = None
+            self.spin_started_at = None
+
     def _report(self) -> None:
+        if self.continuous:
+            self.state.set_module("servo", {
+                "enabled": True,
+                "gpio": self.cfg["gpio"],
+                "backend": None if self.driver is None else self.driver.name,
+                "servo_type": "continuous",
+                "angle_deg": round(self.shaft_deg, 1),
+                "target_deg": round(self.target_shaft, 1),
+                "pointing_deg": round(shaft_to_azimuth(self.shaft_deg, self.cfg), 1),
+                "end": "front",
+                "source": self.source,
+                "holding": self.spin_dir != 0,
+                "error": self.error,
+            })
+            return
         self.state.set_module("servo", {
             "enabled": True,
             "gpio": self.cfg["gpio"],
             "backend": None if self.driver is None else self.driver.name,
+            "servo_type": "positional",
             "angle_deg": round(self.angle, 1),
             "target_deg": round(self.target, 1),
             "pointing_deg": round(pointing_azimuth(self.angle, self.cfg, self.end == "rear"), 1),

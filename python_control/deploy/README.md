@@ -243,7 +243,7 @@ sets which direction counts as 0°. Run these commands from `~/python_control`.
    sudo systemctl stop doa-tracker
    ```
 
-2. Sweep the servo:
+2. Sweep the pan servo (positional 180° SG90 on GPIO13):
 
    ```bash
    sudo .venv/bin/python -m doa_tracker --servo-test
@@ -251,96 +251,57 @@ sets which direction counts as 0°. Run these commands from `~/python_control`.
 
    It turns the horn slowly (30°/s) through azimuths 0°, 90° and 180°
    counter-clockwise, then clockwise back through 90° and 0° to 270° and 180°.
-   It aims exactly as the tracker does. Just past 90° and 270° it logs "out of
-   range; parking at the centre" and the camera returns to servo 90°, waiting
-   there until the sweep comes back into range. At each stop it prints the
-   servo angle, pulse width and where the camera points. It needs
-   `sudo` because the PWM channel is only handed to your user while the
-   service is starting. If the servo buzzes or strains at either end, open
-   `doa_tracker.toml` and raise `min_pulse_us` or lower `max_pulse_us` by
-   about 100 µs, then run it again.
+   Just past 90° and 270° it logs "out of range; parking at the centre" and the
+   camera returns to servo 90°, waiting there until the sweep comes back into
+   range. If the servo buzzes or strains at either end, open `doa_tracker.toml`
+   and raise `min_pulse_us` or lower `max_pulse_us` by about 100 µs.
 
 3. With the default `center_azimuth_deg = 0`, the test starts and ends with
    the servo at 90°. Fit the pan-tilt kit so the camera looks along the
    array's 0° mark (+X axis) at that position.
 
-4. Check the direction. Start the service (`sudo systemctl start doa-tracker`),
-   stand in front of the camera and talk. The LCD or dashboard should read
-   close to 0°. If it doesn't, set `center_azimuth_deg` in
-   `doa_tracker.toml` to the angle it shows; the camera then covers that angle
-   ±90° and parks facing it.
+4. Talk from one side. If the camera turns away from you, set `direction = -1`
+   in `[servo]`.
 
-5. Talk from one side. If the camera turns away from you, set
-   `direction = -1`.
-
-6. Apply the changes:
+5. Apply the changes:
 
    ```bash
    sudo systemctl restart doa-tracker
    ```
 
-The `out_of_range` setting in `doa_tracker.toml` controls what happens when
-the target is outside the camera's half:
-
-- `"park"` (the default): the camera returns to servo 90° (facing
-  `center_azimuth_deg`) and waits. The LCD footer reads `servo parked`, and
-  the dashboard shows "Sound is outside the camera's range; parked". To stop
-  it jumping back and forth at the edge, it only parks once the target is 10°
-  past 90° or 270°, and resumes as soon as the target is back inside.
-- `"clamp"`: the camera stays at the nearer end stop.
-- `"mirror"`: the camera points at the same angle reflected to the front.
-- `"flip"`: treats the horn as double-ended, so the rear end points at
-  sounds behind it. The camera faces away from those sounds, so this is only
-  useful without the camera.
-
-`camera_assist = true` (the default) hands the pan over from the sound
-direction to the camera once the tilt locks onto a drone. The LCD footer then
-shows `cam`, the dashboard adds "· camera" after the servo angle, and the log
-says "Pan servo now following the drone in the camera image". If the camera
-loses the drone for `lost_after_s`, the pan goes back to following the sound.
-Set it to `false` to steer the pan by sound only.
-
-The camera is not at the array centre: `camera_forward_cm` (7.5) is how far it
-sits along 0°, and `camera_right_cm` (5) is how far toward 270°, which is to
-the right when looking along 0°. While the pan follows the sound, it aims along
-the line from the camera to a point `sound_range_m` (10 m) out on the array's
-azimuth, so a sound straight ahead is aimed slightly left of 0°. Once the
-camera locks on, it follows the drone in the image and this offset is not
-applied again. The shift is under 1° at 10 m, so it only moves the horn once it
-exceeds `deadband_deg`, which happens inside about 2 m. Set `sound_range_m` to
-0 to ignore the offset, or to the range you expect.
+With `out_of_range = "park"` (the default), the camera parks at servo 90°
+(facing `center_azimuth_deg`) when a sound is outside `center_azimuth_deg ± 90°`.
 
 ### Tilt servo
 
-The tilt servo's angle that holds the camera level depends on how the kit was
-assembled. `level_servo_deg` is that angle. `direction` says which way the
-servo turns to tilt the camera up.
+By default `[tilt]` drives the 360° continuous-rotation SG90 on GPIO12
+(`servo_type = "continuous"`), scanning `0°` (level horizon) to `90°` (straight up).
+Instead of holding a non-neutral pulse (which spins the motor full revolutions),
+the controller pulses `stop_pulse_us ± spin_offset_us` only briefly for the exact
+angle change at `turn_rate_dps`, then immediately releases PWM (`0 µs`) so the
+motor sits completely still at each scan stop (`0°`, `45°`, `90°`) and parks back
+at `0°` on stop/restart.
 
-1. With the service stopped, sweep the tilt servo:
+1. Position the camera level at the horizon (`0°`), stop the service, and test the sweep:
 
    ```bash
+   sudo systemctl stop doa-tracker
    sudo .venv/bin/python -m doa_tracker --servo-test tilt
    ```
 
-   It holds the level pose (pulse 1500 µs) for one second, then creeps at 20°/s
-   through the lowest elevation, level, the highest, and back. With the current
-   settings that is -90°, 0°, 90°, 0°, -90°, the servo's full travel. Press
-   Ctrl+C as soon as the plate starts to touch the pan body, and set
-   `min_elevation_deg` to the elevation printed on that line.
+   It pauses 1 s at `0°`, steps `0° -> 45° -> 90° -> 45° -> 0°` with 1 s stops (`0 µs`
+   pulse) at each angle, and parks back at `0°` on exit or `Ctrl+C`.
 
-2. At elevation 0° the camera should look level at the horizon. If it doesn't,
-   change `level_servo_deg` in the `[tilt]` section of `doa_tracker.toml` and
-   sweep again.
-3. If the camera tilts down when the elevation number is going up, change
-   `direction` from `-1` to `1`, or the other way around.
-4. The settings check only refuses a range that would need a servo angle
-   outside 0-180°. There is no 0-90° limit. If the plate hits the pan body
-   before the end of the sweep, set `min_elevation_deg` to the elevation shown
-   in the log at that moment.
+2. If the camera tilts **down** when moving from `0°` toward `90°`, flip `direction`
+   between `-1` and `1` in `[tilt]` of `doa_tracker.toml`.
+3. If `0° -> 90°` rotates **more** than 90° physically, increase `turn_rate_dps`
+   (e.g. `150.0` so each move pulses shorter). If it rotates **less** than 90°,
+   decrease `turn_rate_dps` (e.g. `95.0`).
+4. If over many scans gravity makes downward travel slightly faster than upward
+   travel, raise `down_speed_ratio` slightly (e.g. `1.05`).
 
-`scan_elevations`, `scan_dwell_s` and the speeds in `[tilt]` control the
-search pattern. The Camera v2 sees about 49° vertically, so the default stops
-at 15°, 45° and 75° cover 0° to 90° with some overlap.
+`scan_elevations` (`[0.0, 45.0, 90.0]`) and `scan_dwell_s` (`1.0`) control the
+0°–90° search pattern across the upper hemisphere.
 
 ## 8. Run the drone detector on the PC
 
@@ -430,14 +391,19 @@ at full throttle. The tracker looks for a tone between `bpf_min_hz` and
 `bpf_max_hz` (100–800 Hz) together with at least 3 of its first 5 harmonics.
 When the same BPF holds for 1.5 seconds, it flags a drone:
 
-- the dashboard badge turns red: `Drone BPF detected · 375 Hz · 7,500 RPM`,
-  dashed lines mark the harmonics, a red bar runs along the top of the
-  spectrogram while the flag is on, and the browser tab title changes,
-- the **Drone (acoustic)** section shows the BPF, motor RPM (using `blades`)
-  and how many harmonics matched,
-- the LCD's top-left label changes from `AZIMUTH` to a red `DRONE 375Hz`,
-- the log says `Drone BPF detected: 375.2 Hz (7504 RPM with 3 blades), 5/5
-  harmonics`.
+- the CNN detector (`cnn/CNN_live.py` with `cnn/drone_cnn_4class.pth`) turns
+  each 1.0 s window (every 0.5 s) into a 64-band log-mel spectrogram and
+  classifies `Drone` vs `Noise`. Only `cnn/CNN_live.py` and
+  `cnn/drone_cnn_4class.pth` need to be copied onto the Pi (not `cnn/audio_mels`);
+  it uses PyTorch + librosa when installed, and runs directly on NumPy in the
+  shipped Pi `.venv` with no extra packages needed. When a drone is detected,
+  the spectrogram pill and canvas overlay show `CNN: DRONE · xx%`, a red strip
+  marks those seconds along the spectrogram, and the LCD switches to red
+  `DRONE xx%` (`NO DRONE` in green when clear),
+- the dashboard BPF badge turns red: `Drone BPF · 375 Hz · 7,500 RPM`,
+  dashed lines mark the harmonics, and the **Drone (acoustic)** section shows
+  both the CNN score and the BPF, motor RPM (using `blades`) and harmonics,
+- the log prints `Drone CNN detected` and `Drone BPF detected` transitions.
 
 An amber `Possible BPF` badge means a harmonic comb is showing but hasn't
 held long enough yet. The flag clears 2 seconds (`hold_s`) after the comb
@@ -459,6 +425,7 @@ Other tuning in `[acoustic]`:
 | `confirm_s` | longer means fewer false alarms but a slower flag |
 | `display_max_hz`, `history_s` | spectrogram height and length on the dashboard |
 | `spl_offset_db` | show the mic level in dB SPL instead of dBFS (see below) |
+| `cnn_enabled`, `cnn_model`, `cnn_confidence` | toggle or tune the sliding-window log-mel CNN (`cnn/CNN_live.py`) |
 
 ### Showing the level in dB SPL
 

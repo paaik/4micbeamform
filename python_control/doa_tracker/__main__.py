@@ -103,12 +103,12 @@ def main(argv=None) -> int:
         from .cloud import send_test
         return send_test(settings["cloud"])
     if args.servo_test:
-        from .servo import ServoError, pan_test, sweep
-        from .tilt import sweep_positions
+        from .servo import ServoError, pan_test
+        from .tilt import tilt_test
         try:
             if args.servo_test == "pan":
                 return pan_test(settings["servo"])
-            return sweep(settings["tilt"], sweep_positions(settings["tilt"]))
+            return tilt_test(settings["tilt"])
         except (ServoError, OSError) as exc:
             log.error("Servo test failed: %s", exc)
             return 1
@@ -196,7 +196,7 @@ def main(argv=None) -> int:
         if server is not None:
             server.close()
         for worker in workers:
-            worker.join(timeout=3.0)
+            worker.join(timeout=5.0)
     return 0
 
 

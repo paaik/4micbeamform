@@ -16,12 +16,16 @@ import collections
 import logging
 import math
 import queue
+import sys
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 
 log = logging.getLogger(__name__)
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
 
 REOPEN_S = 5.0
 STALL_S = 3.0
@@ -58,6 +62,26 @@ def find_microphone(sd, wanted):
         elif wanted in lower:
             return index, name
     return None
+
+
+def resolve_cnn_model_path(cfg: dict) -> Path:
+    raw = Path(cfg["cnn_model"])
+    return raw if raw.is_absolute() else (ROOT_DIR / raw)
+
+
+def load_cnn_detector(cfg: dict):
+    """Load `LiveDroneCNN` from `cnn/CNN_live.py` with settings from `[acoustic]`."""
+    if str(ROOT_DIR) not in sys.path:
+        sys.path.insert(0, str(ROOT_DIR))
+    from cnn.CNN_live import LiveDroneCNN
+
+    return LiveDroneCNN(
+        model_path=resolve_cnn_model_path(cfg),
+        data_mel_dir=ROOT_DIR / "cnn" / "audio_mels",
+        conf_threshold=cfg["cnn_confidence"],
+        window_s=cfg["cnn_window_s"],
+        hop_s=cfg["cnn_hop_s"],
+    )
 
 
 def running_median(values: np.ndarray, half: int) -> np.ndarray:
@@ -182,9 +206,9 @@ class BpfTracker:
 
 
 class Analyzer:
-    """Cut audio into overlapping frames; each frame gives a display column and a detector result."""
+    """Cut audio into overlapping frames; each frame gives a display column and detector results."""
 
-    def __init__(self, cfg: dict, rate: int):
+    def __init__(self, cfg: dict, rate: int, cnn=None):
         self.n = cfg["fft_size"]
         self.hop = max(1, round(cfg["hop_s"] * rate))
         self.window = np.hanning(self.n).astype(np.float32)
@@ -198,9 +222,12 @@ class Analyzer:
         self.detector = BpfDetector(cfg, rate, self.n)
         self.tracker = BpfTracker(cfg)
         self.background_s = cfg["background_s"]
+        self.cnn = cnn
+        if self.cnn is not None:
+            self.cnn.reset(rate)
 
     def feed(self, samples: np.ndarray):
-        """Yield (column bytes, comb, rms dBFS) for every full hop in `samples`."""
+        """Yield (column bytes, comb, rms dBFS, cnn_step) for every full hop in `samples`."""
         self.pending = np.concatenate((self.pending, samples))
         while len(self.pending) >= self.hop:
             block, self.pending = self.pending[:self.hop], self.pending[self.hop:]
@@ -214,8 +241,10 @@ class Analyzer:
             tracker = self.tracker
             learn = not tracker.detected or time.monotonic() - tracker.since > self.background_s
             comb = self.detector.analyse(power, learn)
+            cnn_updates = self.cnn.feed(block) if self.cnn is not None else []
+            cnn_step = cnn_updates[-1] if cnn_updates else None
             rms = float(np.sqrt(np.mean(np.square(block, dtype=np.float64))))
-            yield scaled.tobytes(), comb, 20.0 * math.log10(rms + 1e-12)
+            yield scaled.tobytes(), comb, 20.0 * math.log10(rms + 1e-12), cnn_step
 
 
 class SpectrumHub:
@@ -233,11 +262,19 @@ class SpectrumHub:
             self._columns.clear()
             self._cond.notify_all()
 
-    def publish(self, t: float, column: bytes, mark: int, bpf_hz) -> None:
+    def publish(self, t: float, column: bytes, mark: int, bpf_hz,
+                cnn_mark: int = 0, cnn_prob: float | None = None) -> None:
         with self._cond:
             self._seq += 1
-            self._columns.append([self._seq, round(t, 2), base64.b64encode(column).decode("ascii"), mark,
-                                  None if bpf_hz is None else round(bpf_hz, 1)])
+            self._columns.append([
+                self._seq,
+                round(t, 2),
+                base64.b64encode(column).decode("ascii"),
+                mark,
+                None if bpf_hz is None else round(bpf_hz, 1),
+                int(cnn_mark),
+                None if cnn_prob is None else round(float(cnn_prob), 3),
+            ])
             self._cond.notify_all()
 
     def wait(self, after_seq: int, meta_id, timeout: float):
@@ -264,6 +301,19 @@ class AcousticModule:
         self.device = None
         self.rate = None
         self.analyzer = None
+        self.cnn = None
+        self.cnn_error = None
+        self.cnn_result = None
+        self.cnn_detected = False
+        self.cnn_since = None
+        if self.cfg.get("cnn_enabled", True):
+            try:
+                self.cnn = load_cnn_detector(self.cfg)
+                log.info("Acoustic CNN loaded (%s, classes %s, threshold %.0f%%)",
+                         self.cnn.backend, self.cnn.class_names, self.cfg["cnn_confidence"] * 100)
+            except Exception as exc:
+                self.cnn_error = str(exc)
+                log.warning("Acoustic CNN unavailable: %s", exc)
         self.audio = queue.Queue(maxsize=200)
         self.dropped = 0
         self.last_attempt = -math.inf
@@ -291,8 +341,8 @@ class AcousticModule:
                     self._report()
                     continue
                 self.last_audio = time.monotonic()
-                for column, comb, level in self.analyzer.feed(block):
-                    self._frame(column, comb, level)
+                for column, comb, level, cnn_step in self.analyzer.feed(block):
+                    self._frame(column, comb, level, cnn_step)
                 self._report()
         finally:
             self._close()
@@ -331,7 +381,10 @@ class AcousticModule:
         self.device = found[1].strip()
         self.error = None
         self.last_audio = time.monotonic()
-        self.analyzer = Analyzer(self.cfg, self.rate)
+        self.cnn_result = None
+        self.cnn_detected = False
+        self.cnn_since = None
+        self.analyzer = Analyzer(self.cfg, self.rate, cnn=self.cnn)
         self.hub.reset({
             "device": self.device,
             "rate": self.rate,
@@ -344,9 +397,12 @@ class AcousticModule:
             "bpf_min_hz": self.cfg["bpf_min_hz"],
             "bpf_max_hz": self.cfg["bpf_max_hz"],
             "harmonics": self.cfg["harmonics"],
+            "cnn_enabled": bool(self.cfg.get("cnn_enabled", True)),
+            "cnn_threshold": self.cfg["cnn_confidence"],
         })
-        log.info("Measurement microphone %r at %d Hz; spectrogram 0-%.0f Hz, BPF search %g-%g Hz",
-                 self.device, self.rate, self.analyzer.max_hz, self.cfg["bpf_min_hz"], self.cfg["bpf_max_hz"])
+        log.info("Measurement microphone %r at %d Hz; spectrogram 0-%.0f Hz, BPF search %g-%g Hz, CNN %s",
+                 self.device, self.rate, self.analyzer.max_hz, self.cfg["bpf_min_hz"], self.cfg["bpf_max_hz"],
+                 "on" if self.cnn is not None else "off")
 
     def _start(self, index: int, name: str):
         info = self.sd.query_devices(index)
@@ -364,9 +420,10 @@ class AcousticModule:
                     last = exc
         raise RuntimeError("cannot open {}: {}".format(name.strip(), last))
 
-    def _frame(self, column: bytes, comb, level: float) -> None:
+    def _frame(self, column: bytes, comb, level: float, cnn_step=None) -> None:
+        now = time.monotonic()
         tracker = self.analyzer.tracker
-        change = tracker.update(comb, time.monotonic())
+        change = tracker.update(comb, now)
         self.level = level
         blades = self.cfg["blades"]
         if change == "detected":
@@ -374,10 +431,32 @@ class AcousticModule:
                      tracker.bpf_hz, tracker.bpf_hz * 60 / blades, blades, comb["harmonics"], self.cfg["harmonics"])
         elif change == "lost":
             log.info("Drone BPF signature lost (was %.1f Hz)", tracker.bpf_hz)
+
+        cnn_changed = False
+        if cnn_step is not None:
+            was_drone = self.cnn_detected
+            was_empty = self.cnn_result is None
+            self.cnn_result = cnn_step
+            self.cnn_detected = bool(cnn_step["is_drone"])
+            if self.cnn_detected and not was_drone:
+                self.cnn_since = now
+                cnn_changed = True
+                log.info("Drone CNN detected: %s (%.0f%% confidence)",
+                         cnn_step["label"], cnn_step["confidence"] * 100)
+            elif not self.cnn_detected and was_drone:
+                self.cnn_since = None
+                cnn_changed = True
+                log.info("Drone CNN cleared (now %s %.0f%%)",
+                         cnn_step["label"], cnn_step["confidence"] * 100)
+            elif was_empty:
+                cnn_changed = True
+
         mark = 2 if tracker.detected else (1 if comb is not None else 0)
         shown = tracker.bpf_hz if tracker.detected else (comb or {}).get("bpf_hz")
-        self.hub.publish(time.time(), column, mark, shown)
-        if change:
+        cnn_mark = 1 if self.cnn_detected else 0
+        cnn_prob = None if self.cnn_result is None else self.cnn_result["drone_prob"]
+        self.hub.publish(time.time(), column, mark, shown, cnn_mark, cnn_prob)
+        if change or cnn_changed:
             self._report(force=True, notify=True)
 
     def _report(self, force: bool = False, notify: bool = False) -> None:
@@ -386,9 +465,11 @@ class AcousticModule:
             return
         self.last_status = now
         tracker = self.analyzer.tracker if self.analyzer is not None and self.stream is not None else None
-        detected = bool(tracker and tracker.detected)
+        bpf_detected = bool(tracker and tracker.detected)
         last = tracker.last if tracker else None
-        bpf = tracker.bpf_hz if detected else None
+        bpf = tracker.bpf_hz if bpf_detected else None
+        cnn_res = self.cnn_result if self.stream is not None else None
+        cnn_detected = bool(self.stream is not None and self.cnn_detected and cnn_res is not None)
         level = None if self.level is None or self.stream is None else round(self.level, 1)
         offset = self.cfg["spl_offset_db"]
         self.state.set_module("acoustic", {
@@ -398,16 +479,28 @@ class AcousticModule:
             "sample_rate": self.rate if self.stream is not None else None,
             "level_dbfs": level,
             "level_db_spl": None if level is None or not offset else round(level + offset, 1),
-            "detected": detected,
+            "detected": bool(cnn_detected or bpf_detected),
+            "bpf_detected": bpf_detected,
             "bpf_hz": None if bpf is None else round(bpf, 1),
             "rpm": None if bpf is None else round(bpf * 60 / self.cfg["blades"]),
             "blades": self.cfg["blades"],
-            "harmonics": last["harmonics"] if detected and last else None,
+            "harmonics": last["harmonics"] if bpf_detected and last else None,
             "harmonics_searched": self.cfg["harmonics"],
-            "strength_db": round(last["strength_db"], 1) if detected and last else None,
-            "peaks_hz": last["peaks_hz"] if detected and last else [],
-            "detected_for_s": round(now - tracker.since, 1) if detected else None,
+            "strength_db": round(last["strength_db"], 1) if bpf_detected and last else None,
+            "peaks_hz": last["peaks_hz"] if bpf_detected and last else [],
+            "detected_for_s": round(now - tracker.since, 1) if bpf_detected else None,
             "search_hz": [self.cfg["bpf_min_hz"], self.cfg["bpf_max_hz"]],
+            "cnn_enabled": bool(self.cfg.get("cnn_enabled", True)),
+            "cnn_ready": self.cnn is not None,
+            "cnn_backend": self.cnn.backend if self.cnn is not None else None,
+            "cnn_classes": self.cnn.class_names if self.cnn is not None else [],
+            "cnn_label": cnn_res["label"] if cnn_res is not None else None,
+            "cnn_confidence": round(cnn_res["confidence"], 3) if cnn_res is not None else None,
+            "cnn_drone_prob": round(cnn_res["drone_prob"], 3) if cnn_res is not None else None,
+            "cnn_detected": cnn_detected,
+            "cnn_detected_for_s": round(now - self.cnn_since, 1) if cnn_detected and self.cnn_since is not None else None,
+            "cnn_threshold": self.cfg["cnn_confidence"],
+            "cnn_error": self.cnn_error,
             "dropped_blocks": self.dropped,
             "error": self.error,
         }, notify=notify)
@@ -416,6 +509,8 @@ class AcousticModule:
         log.warning("Measurement microphone: %s", message)
         if self.analyzer is not None and self.analyzer.tracker.detected:
             log.info("Drone BPF signature lost (was %.1f Hz)", self.analyzer.tracker.bpf_hz)
+        if self.cnn_detected:
+            log.info("Drone CNN cleared (microphone disconnected)")
         self.error = message
         self._close()
         self._report(force=True, notify=True)
@@ -429,5 +524,8 @@ class AcousticModule:
                 pass
             self.stream = None
         self.level = None
+        self.cnn_result = None
+        self.cnn_detected = False
+        self.cnn_since = None
         while not self.audio.empty():
             self.audio.get_nowait()

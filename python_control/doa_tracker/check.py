@@ -56,8 +56,15 @@ def run(settings: dict) -> int:
         ok, detail = check_microphone(settings["acoustic"])
         failed |= ok is False
         line(ok, "mic", detail)
+        if settings["acoustic"].get("cnn_enabled", True):
+            cnn_ok, cnn_detail = check_cnn(settings["acoustic"])
+            failed |= not cnn_ok
+            line(cnn_ok, "cnn", cnn_detail)
+        else:
+            line(None, "cnn", "disabled")
     else:
         line(None, "mic", "disabled")
+        line(None, "cnn", "disabled")
 
     if settings["cloud"]["enabled"]:
         from .cloud import check_connection
@@ -84,6 +91,19 @@ def check_microphone(acoustic: dict) -> tuple[bool | None, str]:
         return None, "no input matches device = {!r}; inputs: {}".format(acoustic["device"], "; ".join(inputs) or "none")
     rate = int(sd.query_devices(found[0])["default_samplerate"])
     return True, "{} (device {}, {} Hz)".format(found[1].strip(), found[0], rate)
+
+
+def check_cnn(acoustic: dict) -> tuple[bool, str]:
+    import numpy as np
+    from .acoustic import load_cnn_detector, resolve_cnn_model_path
+
+    try:
+        detector = load_cnn_detector(acoustic)
+        sample = detector.predict_segment(np.zeros(22050, dtype=np.float32), sr=22050)
+    except Exception as exc:
+        return False, str(exc)
+    return True, "{} ({}, classes {}, test -> {})".format(
+        resolve_cnn_model_path(acoustic).name, detector.backend, detector.class_names, sample["label"])
 
 
 def check_camera() -> tuple[bool, str]:

@@ -82,15 +82,12 @@ sudo reboot
 
 ## Calibrate the servos
 
-See step 7 of [`../deploy/README.md`](../deploy/README.md). For the tilt servo,
-`--servo-test tilt` sweeps the elevation range, `level_servo_deg` is the servo
-angle that holds the camera level, and `direction = -1` reverses it. For the
-pan servo:
-`--servo-test` turns the horn slowly through azimuths 0, 90, 180, 90, 0, 270
-and 180, `center_azimuth_deg` sets the azimuth the
-horn faces at servo 90°, and `direction = -1` reverses it. The camera covers
-`center_azimuth_deg` ±90°. With the default `out_of_range = "park"`, it parks
-at servo 90° when the target is outside that range. With
+See step 7 of [`../deploy/README.md`](../deploy/README.md). By default, `[servo]`
+drives the positional (180°) SG90 on pan (`center_azimuth_deg ± 90°`, parking at
+`0°` with `out_of_range = "park"` when outside reach), and `[tilt]` drives the
+360° continuous-rotation SG90 across `0°–90°` using timed velocity pulses
+(`stop_pulse_us ± spin_offset_us`) that release PWM (`0 µs`) at each stop and
+park back to `0°` on exit (`--servo-test tilt` steps `0° -> 45° -> 90° -> 45° -> 0°`). With
 `camera_assist = true`, the pan follows the drone in the camera image once the
 tilt locks on, and follows the sound the rest of the time. The camera sits
 `camera_forward_cm` along 0° and `camera_right_cm` toward 270°, and sound
@@ -101,7 +98,11 @@ mark is the array's +X axis, and angles increase toward +Y.
 
 See step 9 of [`../deploy/README.md`](../deploy/README.md). The microphone can
 be plugged in or out while the tracker runs. Each 0.1 s frame (8192-point FFT)
-gives one spectrogram column. The detector compares the spectrum with the
+gives one spectrogram column, while `cnn/CNN_live.py` (`cnn/drone_cnn_4class.pth`)
+classifies every 1.0 s sliding window (0.5 s hop) on a 64-band log-mel
+spectrogram and shows the CNN drone verdict on both the LCD (`DRONE xx%` /
+`NO DRONE`) and the dashboard spectrogram. Alongside the CNN, the BPF detector
+compares the spectrum with the
 noise around each frequency and with a slowly learned background, then looks
 for a fundamental in `bpf_min_hz`–`bpf_max_hz` plus at least `min_harmonics`
 of its first `harmonics` multiples. A drone is flagged when the same BPF

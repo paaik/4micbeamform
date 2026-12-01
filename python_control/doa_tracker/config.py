@@ -35,6 +35,12 @@ DEFAULTS = {
         "enabled": True,
         "gpio": 13,
         "backend": "auto",
+        "servo_type": "positional",
+        "stop_pulse_us": 1500,
+        "spin_offset_us": 130,
+        "turn_rate_dps": 120.0,
+        "cw_speed_ratio": 1.0,
+        "seam_hysteresis_deg": 10.0,
         "min_pulse_us": 500,
         "max_pulse_us": 2400,
         "center_azimuth_deg": 0.0,
@@ -52,17 +58,23 @@ DEFAULTS = {
         "enabled": True,
         "gpio": 12,
         "backend": "auto",
+        "servo_type": "continuous",
+        "stop_pulse_us": 1500,
+        "spin_offset_us": 130,
+        "turn_rate_dps": 120.0,
+        "down_speed_ratio": 1.0,
+        "start_elevation_deg": 0.0,
         "min_pulse_us": 1000,
         "max_pulse_us": 2000,
         "level_servo_deg": 90.0,
         "direction": -1,
-        "min_elevation_deg": -90.0,
+        "min_elevation_deg": 0.0,
         "max_elevation_deg": 90.0,
-        "scan_elevations": [-40.0, 0.0, 45.0],
+        "scan_elevations": [0.0, 45.0, 90.0],
         "scan_dwell_s": 1.0,
         "scan_speed_dps": 60.0,
         "max_speed_dps": 120.0,
-        "deadband_deg": 1.5,
+        "deadband_deg": 2.0,
         "min_confidence": 0.4,
         "lost_after_s": 2.0,
     },
@@ -96,6 +108,11 @@ DEFAULTS = {
         "background_s": 60.0,
         "blades": 3,
         "spl_offset_db": 0.0,
+        "cnn_enabled": True,
+        "cnn_model": "cnn/drone_cnn_4class.pth",
+        "cnn_window_s": 1.0,
+        "cnn_hop_s": 0.5,
+        "cnn_confidence": 0.55,
     },
     "cloud": {
         "enabled": False,
@@ -115,11 +132,14 @@ CHOICES = {
     ("device", "transport"): ("auto", "usb", "i2c"),
     ("tracking", "source"): ("auto_beam", "doa", "processed"),
     ("servo", "backend"): ("auto", "hardware", "software"),
+    ("servo", "servo_type"): ("continuous", "positional"),
     ("servo", "out_of_range"): ("park", "clamp", "mirror", "flip"),
     ("servo", "camera_assist"): (True, False),
     ("servo", "direction"): (1, -1),
     ("tilt", "backend"): ("auto", "hardware", "software"),
+    ("tilt", "servo_type"): ("continuous", "positional"),
     ("tilt", "direction"): (1, -1),
+    ("acoustic", "cnn_enabled"): (True, False),
 }
 
 
@@ -161,18 +181,41 @@ def validate(settings: dict) -> None:
     if isinstance(pan["sound_range_m"], bool) or not isinstance(pan["sound_range_m"], (int, float)) \
             or not 0 <= pan["sound_range_m"] <= 1000:
         raise ValueError("servo.sound_range_m must be 0 (source far away) or a distance up to 1000 m")
+    if pan["servo_type"] == "continuous":
+        if not 1000 <= pan["stop_pulse_us"] <= 2000:
+            raise ValueError("servo.stop_pulse_us must be 1000-2000 us")
+        if not 20 <= pan["spin_offset_us"] <= 500:
+            raise ValueError("servo.spin_offset_us must be 20-500 us")
+        if not 10.0 <= pan["turn_rate_dps"] <= 1000.0:
+            raise ValueError("servo.turn_rate_dps must be 10-1000 degrees/second")
+        if not 0.5 <= pan["cw_speed_ratio"] <= 2.0:
+            raise ValueError("servo.cw_speed_ratio must be 0.5-2.0")
+        if not 0.0 <= pan["seam_hysteresis_deg"] <= 45.0:
+            raise ValueError("servo.seam_hysteresis_deg must be 0-45 degrees")
 
     tilt = settings["tilt"]
     if settings["servo"]["enabled"] and tilt["enabled"] and settings["servo"]["gpio"] == tilt["gpio"]:
         raise ValueError("servo.gpio and tilt.gpio must be different pins")
     low, high = tilt["min_elevation_deg"], tilt["max_elevation_deg"]
-    if not low < high:
-        raise ValueError("tilt.min_elevation_deg must be below tilt.max_elevation_deg")
-    for elevation in (low, high):
-        servo_angle = tilt["level_servo_deg"] + tilt["direction"] * elevation
-        if not 0 <= servo_angle <= 180:
-            raise ValueError("tilt elevation {}° needs servo angle {}°, outside 0-180; check level_servo_deg "
-                             "and direction".format(elevation, servo_angle))
+    if not (-90.0 <= low < high <= 90.0):
+        raise ValueError("tilt elevations must satisfy -90 <= min_elevation_deg < max_elevation_deg <= 90")
+    if not low <= tilt["start_elevation_deg"] <= high:
+        raise ValueError("tilt.start_elevation_deg must be within min_elevation_deg..max_elevation_deg")
+    if tilt["servo_type"] == "positional":
+        for elevation in (low, high):
+            servo_angle = tilt["level_servo_deg"] + tilt["direction"] * elevation
+            if not 0 <= servo_angle <= 180:
+                raise ValueError("tilt elevation {}° needs servo angle {}°, outside 0-180; check level_servo_deg "
+                                 "and direction".format(elevation, servo_angle))
+    else:
+        if not 1000 <= tilt["stop_pulse_us"] <= 2000:
+            raise ValueError("tilt.stop_pulse_us must be 1000-2000 us")
+        if not 20 <= tilt["spin_offset_us"] <= 500:
+            raise ValueError("tilt.spin_offset_us must be 20-500 us")
+        if not 10.0 <= tilt["turn_rate_dps"] <= 1000.0:
+            raise ValueError("tilt.turn_rate_dps must be 10-1000 degrees/second")
+        if not 0.5 <= tilt["down_speed_ratio"] <= 2.0:
+            raise ValueError("tilt.down_speed_ratio must be 0.5-2.0")
     scan = tilt["scan_elevations"]
     if not isinstance(scan, list) or not scan or not all(low <= float(e) <= high for e in scan):
         raise ValueError("tilt.scan_elevations must be a non-empty list within min/max_elevation_deg")
@@ -213,6 +256,12 @@ def validate(settings: dict) -> None:
     offset = acoustic["spl_offset_db"]
     if isinstance(offset, bool) or not isinstance(offset, (int, float)) or not 0 <= offset <= 200:
         raise ValueError("acoustic.spl_offset_db must be a number from 0 (off, show dBFS) to 200")
+    if not isinstance(acoustic["cnn_model"], str) or not acoustic["cnn_model"].strip():
+        raise ValueError("acoustic.cnn_model must be a non-empty path")
+    if not (0.2 <= acoustic["cnn_window_s"] <= 10.0 and 0.05 <= acoustic["cnn_hop_s"] <= acoustic["cnn_window_s"]):
+        raise ValueError("acoustic CNN needs 0.2 <= cnn_window_s <= 10 and 0.05 <= cnn_hop_s <= cnn_window_s")
+    if not 0.0 < acoustic["cnn_confidence"] <= 1.0:
+        raise ValueError("acoustic.cnn_confidence must be in (0, 1]")
 
     cloud = settings["cloud"]
     if cloud["enabled"] and not str(cloud["url"]).startswith("https://"):

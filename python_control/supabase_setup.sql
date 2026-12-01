@@ -16,6 +16,10 @@ create table if not exists detections (
 alter table detections add column if not exists confidence real;
 alter table detections add column if not exists frame bigint;
 
+grant usage on schema public to anon;
+grant select, insert on table public.detections to anon;
+grant usage, select on sequence public.detections_id_seq to anon;
+
 alter table detections enable row level security;
 
 drop policy if exists "pi can insert" on detections;

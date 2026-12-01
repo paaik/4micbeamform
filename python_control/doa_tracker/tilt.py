@@ -1,10 +1,19 @@
 """Tilt the camera between 0 and 90 degrees of elevation to find and follow a drone.
 
-With nothing detected the tilt servo scans: it steps through `scan_elevations`,
-pausing `scan_dwell_s` at each so the camera gets sharp frames, then reverses.
-When the off-Pi detector reports a box above `min_confidence`, it moves to that
-box's elevation and keeps following it. After `lost_after_s` without one it
-goes back to scanning from the nearest scan position.
+Supports two tilt motor types (`[tilt] servo_type` in `doa_tracker.toml`):
+
+- `"continuous"` (default): 360° continuous-rotation micro servo (e.g. SG90-360 / FS90R),
+  where PWM pulse width controls angular velocity rather than position. Moves by pulsing
+  `stop_pulse_us ± spin_offset_us` for the exact duration needed to turn `delta_deg` at
+  `turn_rate_dps`, then immediately calls `driver.release()` (0 pulses) so the motor sits
+  completely still during `scan_dwell_s` and while locked on target. Parks back at
+  `start_elevation_deg` (0°) on clean shutdown.
+- `"positional"`: standard 180° hobby servo where PWM pulse width maps directly to angle.
+
+With nothing detected the tilt servo scans `scan_elevations` (default 0° -> 45° -> 90° ->
+45° -> 0°), pausing `scan_dwell_s` at each stop so the camera captures sharp frames. When
+the off-Pi detector reports a drone above `min_confidence`, it follows the drone's elevation
+clamped to `[min_elevation_deg, max_elevation_deg]`.
 """
 
 from __future__ import annotations
@@ -17,11 +26,13 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .servo import REOPEN_S, UPDATE_HZ, ServoError, open_driver, pulse_us
+from .servo import REOPEN_S, UPDATE_HZ, ServoError, open_driver, pulse_us, sweep
 
 log = logging.getLogger(__name__)
 
 TRACK_LOG = Path(__file__).resolve().parent.parent / "logs" / "drone_track.csv"
+STOP_TOL_DEG = 0.25
+SETTLE_DEG = 2.5
 
 
 def best_detection(detections, min_confidence: float):
@@ -41,10 +52,102 @@ def servo_angle(elevation: float, tilt: dict) -> float:
     return tilt["level_servo_deg"] + tilt["direction"] * elevation
 
 
+def spin_pulse_us(moving_up: bool, tilt: dict) -> float:
+    """PWM pulse width (us) to rotate a continuous-rotation tilt servo up or down."""
+    sign = 1.0 if moving_up else -1.0
+    return float(tilt["stop_pulse_us"]) + float(tilt["direction"]) * sign * float(tilt["spin_offset_us"])
+
+
+def turn_rate_dps(moving_up: bool, tilt: dict) -> float:
+    """Calibrated angular speed (deg/s) of the continuous-rotation servo."""
+    base = float(tilt["turn_rate_dps"])
+    return base if moving_up else base * float(tilt["down_speed_ratio"])
+
+
+def max_spin_seconds(tilt: dict) -> float:
+    """Hard safety cap so a single continuous move can never exceed the configured elevation span."""
+    span = max(1.0, float(tilt["max_elevation_deg"]) - float(tilt["min_elevation_deg"]))
+    slowest = max(10.0, min(turn_rate_dps(True, tilt), turn_rate_dps(False, tilt)))
+    return span / slowest + 0.05
+
+
+def sweep_elevations(tilt: dict) -> list[float]:
+    low, high = float(tilt["min_elevation_deg"]), float(tilt["max_elevation_deg"])
+    middle = round((low + high) / 2.0, 1)
+    return [low, middle, high, middle, low]
+
+
 def sweep_positions(tilt: dict) -> list[tuple[float, str]]:
-    low, high = tilt["min_elevation_deg"], tilt["max_elevation_deg"]
-    middle = (low + high) / 2.0
-    return [(servo_angle(e, tilt), "elevation {:4.1f}°".format(e)) for e in (low, middle, high, middle, low)]
+    return [(servo_angle(e, tilt), "elevation {:4.1f}°".format(e)) for e in sweep_elevations(tilt)]
+
+
+def move_continuous_blocking(driver, current_deg: float, goal_deg: float, tilt: dict) -> float:
+    """Turn a continuous-rotation tilt servo from `current_deg` to `goal_deg` and release PWM."""
+    low, high = float(tilt["min_elevation_deg"]), float(tilt["max_elevation_deg"])
+    goal = max(low, min(high, goal_deg))
+    delta = goal - current_deg
+    if abs(delta) <= STOP_TOL_DEG:
+        driver.release()
+        return current_deg
+    moving_up = delta > 0
+    rate = turn_rate_dps(moving_up, tilt)
+    duration = min(abs(delta) / rate, max_spin_seconds(tilt))
+    pulse = spin_pulse_us(moving_up, tilt)
+    t0 = time.monotonic()
+    deadline = t0 + duration
+    driver.pulse(pulse)
+    try:
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(1.0 / UPDATE_HZ, rem))
+    finally:
+        driver.release()
+    actual_dt = max(0.0, time.monotonic() - t0)
+    sign = 1.0 if moving_up else -1.0
+    return current_deg + sign * rate * actual_dt
+
+
+def tilt_test(tilt: dict) -> int:
+    """Sweep the tilt servo across min..max elevation (0° -> 45° -> 90° -> 45° -> 0°) and park back at start."""
+    if tilt.get("servo_type") == "positional":
+        return sweep(tilt, sweep_positions(tilt))
+
+    driver = open_driver(tilt)
+    elevation = float(tilt["start_elevation_deg"])
+    stops = sweep_elevations(tilt)
+    log.info(
+        "Tilt servo on GPIO%d via %s (continuous mode: %.0f°-%.0f°, %.0f°/s at %d±%d us)",
+        tilt["gpio"], driver.name, tilt["min_elevation_deg"], tilt["max_elevation_deg"],
+        tilt["turn_rate_dps"], tilt["stop_pulse_us"], tilt["spin_offset_us"],
+    )
+    try:
+        driver.release()
+        log.info("elevation %5.1f°  pulse    0 us  start (camera level, motor stopped)", elevation)
+        time.sleep(1.0)
+        for goal in stops:
+            delta = goal - elevation
+            if abs(delta) > STOP_TOL_DEG:
+                moving_up = delta > 0
+                pulse = spin_pulse_us(moving_up, tilt)
+                est_s = abs(delta) / turn_rate_dps(moving_up, tilt)
+                log.info("moving %+5.1f° -> %5.1f°  pulse %4.0f us for %.2f s",
+                         delta, goal, pulse, est_s)
+                elevation = move_continuous_blocking(driver, elevation, goal, tilt)
+            log.info("elevation %5.1f°  pulse    0 us  stopped (holding)", elevation)
+            time.sleep(1.0)
+    finally:
+        try:
+            start = float(tilt["start_elevation_deg"])
+            if abs(elevation - start) > 1.0:
+                log.info("Parking tilt back to %.1f°", start)
+                move_continuous_blocking(driver, elevation, start, tilt)
+            driver.release()
+        except Exception:
+            pass
+        driver.close()
+    return 0
 
 
 class TiltController:
@@ -53,11 +156,13 @@ class TiltController:
         self.state = state
         self.hub = hub
         self.cloud = cloud
+        self.continuous = tilt.get("servo_type", "continuous") == "continuous"
         self.scan = sorted(float(e) for e in tilt["scan_elevations"])
-        self.scan_index = 0
+        start = float(tilt.get("start_elevation_deg", self.scan[0]))
+        self.elevation = start if self.continuous else self.scan[0]
+        self.scan_index = min(range(len(self.scan)), key=lambda i: abs(self.scan[i] - self.elevation))
         self.scan_step = 1
-        self.elevation = self.scan[0]
-        self.target = self.scan[0]
+        self.target = self.scan[self.scan_index]
         self.mode = "scan"
         self.arrived_at = None
         self.last_seq = None
@@ -68,6 +173,9 @@ class TiltController:
         self.driver = None
         self.last_attempt = -math.inf
         self.error = None
+        self.spin_dir = 0
+        self.spin_t = None
+        self.spin_started_at = None
 
     def run(self, stop: threading.Event) -> None:
         last = time.monotonic()
@@ -76,10 +184,10 @@ class TiltController:
                 now = time.monotonic()
                 if self.driver is None and now - self.last_attempt >= REOPEN_S:
                     self._open(now)
-                self._step(now, now - last)
+                wait_s = self._step(now, now - last)
                 last = now
                 self._report(now)
-                stop.wait(1.0 / UPDATE_HZ)
+                stop.wait(wait_s)
         finally:
             self._close()
 
@@ -93,10 +201,30 @@ class TiltController:
             self.error = str(exc)
             return
         self.error = None
-        log.info("Tilt servo on GPIO%d via %s", self.cfg["gpio"], self.driver.name)
-        self._send()
+        self.spin_dir = 0
+        self.spin_t = None
+        self.spin_started_at = None
+        if self.continuous:
+            log.info(
+                "Tilt servo on GPIO%d via %s (continuous %.0f°-%.0f°, %.0f°/s at %d±%d us)",
+                self.cfg["gpio"], self.driver.name,
+                self.cfg["min_elevation_deg"], self.cfg["max_elevation_deg"],
+                self.cfg["turn_rate_dps"], self.cfg["stop_pulse_us"], self.cfg["spin_offset_us"],
+            )
+            try:
+                self.driver.release()
+            except OSError as exc:
+                self._fail(exc)
+        else:
+            log.info("Tilt servo on GPIO%d via %s (positional %.0f°-%.0f°)",
+                     self.cfg["gpio"], self.driver.name,
+                     self.cfg["min_elevation_deg"], self.cfg["max_elevation_deg"])
+            self._send_positional()
 
-    def _step(self, now: float, elapsed: float) -> None:
+    def _step(self, now: float, elapsed: float) -> float:
+        if self.continuous and self.driver is not None:
+            self._integrate_spin(now)
+
         self._follow_detections(now)
         if self.mode == "track" and now - self.last_seen > self.cfg["lost_after_s"]:
             log.info("Drone lost at %.1f° elevation; scanning", self.elevation)
@@ -107,13 +235,86 @@ class TiltController:
             self._advance_scan(now)
 
         if self.driver is None:
+            return 1.0 / UPDATE_HZ
+        if self.continuous:
+            return self._step_continuous()
+        self._step_positional(min(elapsed, 0.1))
+        return 1.0 / UPDATE_HZ
+
+    def _integrate_spin(self, now: float) -> None:
+        if self.spin_dir == 0 or self.spin_t is None:
             return
+        dt = max(0.0, min(now - self.spin_t, 0.25))
+        self.spin_t = now
+        rate = turn_rate_dps(self.spin_dir > 0, self.cfg)
+        self.elevation += self.spin_dir * rate * dt
+
+    def _stop_motor(self) -> None:
+        if self.driver is None:
+            self.spin_dir = 0
+            self.spin_t = None
+            self.spin_started_at = None
+            return
+        self._integrate_spin(time.monotonic())
+        try:
+            self.driver.release()
+        except OSError as exc:
+            self._fail(exc)
+            return
+        self.spin_dir = 0
+        self.spin_t = None
+        self.spin_started_at = None
+
+    def _start_spin(self, want_dir: int) -> None:
+        pulse = spin_pulse_us(want_dir > 0, self.cfg)
+        try:
+            self.driver.pulse(pulse)
+        except OSError as exc:
+            self._fail(exc)
+            return
+        t = time.monotonic()
+        self.spin_dir = want_dir
+        self.spin_t = t
+        self.spin_started_at = t
+
+    def _step_continuous(self) -> float:
+        low, high = self.cfg["min_elevation_deg"], self.cfg["max_elevation_deg"]
+        self.target = max(low, min(high, self.target))
+        delta = self.target - self.elevation
+        at_limit = (delta > 0 and self.elevation >= high - 1e-3) or (delta < 0 and self.elevation <= low + 1e-3)
+
+        if self.spin_dir != 0:
+            timed_out = (
+                self.spin_started_at is not None
+                and (time.monotonic() - self.spin_started_at) >= max_spin_seconds(self.cfg)
+            )
+            crossed = delta * self.spin_dir <= 0
+            if abs(delta) <= STOP_TOL_DEG or (crossed and abs(delta) <= SETTLE_DEG) or at_limit or timed_out:
+                self._stop_motor()
+                return 1.0 / UPDATE_HZ
+            want_dir = 1 if delta > 0 else -1
+            if want_dir != self.spin_dir:
+                self._start_spin(want_dir)
+                if self.driver is None:
+                    return 1.0 / UPDATE_HZ
+        else:
+            if abs(delta) <= SETTLE_DEG or at_limit:
+                return 1.0 / UPDATE_HZ
+            self._start_spin(1 if delta > 0 else -1)
+            if self.driver is None:
+                return 1.0 / UPDATE_HZ
+
+        rate = turn_rate_dps(self.spin_dir > 0, self.cfg)
+        rem_s = abs(self.target - self.elevation) / rate
+        return max(0.002, min(1.0 / UPDATE_HZ, rem_s))
+
+    def _step_positional(self, elapsed: float) -> None:
         delta = self.target - self.elevation
         if abs(delta) > 0.05:
             speed = self.cfg["max_speed_dps"] if self.mode == "track" else self.cfg["scan_speed_dps"]
             step = speed * elapsed
             self.elevation += max(-step, min(step, delta))
-            self._send()
+            self._send_positional()
 
     def _follow_detections(self, now: float) -> None:
         result = None if self.hub is None else self.hub.latest_result()
@@ -125,14 +326,16 @@ class TiltController:
             return
         goal = max(self.cfg["min_elevation_deg"], min(self.cfg["max_elevation_deg"], detection["elevation_deg"]))
         azimuth = detection.get("azimuth_deg")
-        if self.mode != "track":
+        entering_track = self.mode != "track"
+        if entering_track:
             log.info("Drone found (%s %.0f%%) at azimuth %s, elevation %.1f°; tracking",
                      detection["label"], detection["confidence"] * 100,
-                     "unknown" if azimuth is None else "{:.1f}°".format(azimuth), detection["elevation_deg"])
-            self.last_logged = (azimuth, detection["elevation_deg"])
+                     "unknown" if azimuth is None else "{:.1f}°".format(azimuth), goal)
+            self.last_logged = (azimuth, goal)
         self.mode, self.lock, self.last_seen = "track", detection, now
         self._record(detection, result["seq"])
-        if abs(goal - self.target) >= self.cfg["deadband_deg"]:
+        ref = self.elevation if self.continuous else self.target
+        if entering_track or abs(goal - ref) >= self.cfg["deadband_deg"]:
             self.target = goal
 
     def _record(self, detection: dict, seq: int) -> None:
@@ -179,7 +382,8 @@ class TiltController:
             self.track_log = None
 
     def _advance_scan(self, now: float) -> None:
-        if abs(self.elevation - self.target) > 0.05 or len(self.scan) < 2:
+        tol = SETTLE_DEG if self.continuous else 0.05
+        if (self.continuous and self.spin_dir != 0) or abs(self.elevation - self.target) > tol or len(self.scan) < 2:
             return
         if self.arrived_at is None:
             self.arrived_at = now
@@ -190,35 +394,61 @@ class TiltController:
         self.scan_index += self.scan_step
         self.target, self.arrived_at = self.scan[self.scan_index], None
 
-    def _send(self) -> None:
+    def _send_positional(self) -> None:
         try:
             self.driver.pulse(pulse_us(servo_angle(self.elevation, self.cfg), self.cfg))
         except OSError as exc:
-            log.warning("Tilt servo output failed: %s", exc)
-            self.error = str(exc)
-            self._close()
+            self._fail(exc)
 
-    def _close(self) -> None:
+    def _fail(self, exc: Exception) -> None:
+        log.warning("Tilt servo output failed: %s", exc)
+        self.error = str(exc)
+        self.spin_dir = 0
+        self.spin_t = None
+        self.spin_started_at = None
         if self.driver is not None:
             try:
                 self.driver.close()
             except Exception:
                 pass
             self.driver = None
+
+    def _close(self) -> None:
+        if self.driver is not None:
+            try:
+                if self.continuous:
+                    self._integrate_spin(time.monotonic())
+                    self.driver.release()
+                    start = float(self.cfg.get("start_elevation_deg", 0.0))
+                    if abs(self.elevation - start) > 1.0:
+                        log.info("Parking tilt servo from %.1f° back to %.1f°", self.elevation, start)
+                        self.elevation = move_continuous_blocking(self.driver, self.elevation, start, self.cfg)
+                    self.driver.release()
+            except Exception:
+                pass
+            try:
+                self.driver.close()
+            except Exception:
+                pass
+            self.driver = None
+            self.spin_dir = 0
+            self.spin_t = None
+            self.spin_started_at = None
         self._close_log()
 
     def _report(self, now: float) -> None:
-        moving = abs(self.target - self.elevation) > 0.05
+        moving = (self.spin_dir != 0) if self.continuous else (abs(self.target - self.elevation) > 0.05)
         if self.hub is not None:
             self.hub.pose = {"elevation_deg": self.elevation if self.driver else None, "moving": moving}
         self.state.set_module("tilt", {
             "enabled": True,
             "gpio": self.cfg["gpio"],
             "backend": None if self.driver is None else self.driver.name,
+            "servo_type": "continuous" if self.continuous else "positional",
             "mode": self.mode,
             "elevation_deg": round(self.elevation, 1),
             "target_deg": round(self.target, 1),
-            "servo_deg": round(servo_angle(self.elevation, self.cfg), 1),
+            "servo_deg": None if self.continuous else round(servo_angle(self.elevation, self.cfg), 1),
             "moving": moving,
             "lock": self.lock,
             "last_seen_s": None if self.lock is None else round(now - self.last_seen, 2),

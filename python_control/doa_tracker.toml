@@ -32,9 +32,11 @@ enabled = true
 refresh_hz = 8.0
 
 [servo]
+# Pan motor on the pan-tilt kit (GPIO13, header pin 33): positional (180°) SG90.
 enabled = true
 gpio = 13                  # header pin 33; RP1 hardware PWM0 channel 1
 backend = "auto"           # "hardware" (sysfs PWM), "software" (lgpio), "auto"
+servo_type = "positional"  # "positional" (180° SG90) or "continuous" (360° SG90)
 min_pulse_us = 500         # pulse for servo 0 degrees; raise it if the SG90 buzzes at the end stop
 max_pulse_us = 2400        # pulse for servo 180 degrees; lower it if the SG90 buzzes at the end stop
 center_azimuth_deg = 0.0   # array azimuth the horn faces at servo 90 degrees
@@ -59,28 +61,34 @@ max_speed_dps = 300.0      # slew limit, degrees per second
 release_after_s = 2.0      # stop pulses after this long still (quiet, no buzz); 0 holds torque
 
 [tilt]
-# Second SG90 on the pan-tilt kit. Elevation is not limited to 0-90: negative looks down,
-# positive looks up, and the whole range has to stay inside the servo's 0-180 degrees.
-# It scans scan_elevations until the off-Pi detector reports a drone, then follows the drone's
-# elevation, and goes back to scanning after lost_after_s without a detection.
+# Tilt motor on the pan-tilt kit (GPIO12, header pin 32): 360° continuous-rotation SG90,
+# scanning 0° (level horizon) to 90° (straight up).
+# Pulses stop_pulse_us +/- spin_offset_us only briefly for the exact angle change needed,
+# then releases PWM (0 us) so it stops cleanly at each scan stop and never spins 360°.
+# Automatically parks back to start_elevation_deg (0°) on stop/restart.
 enabled = true
 gpio = 12                  # header pin 32; RP1 hardware PWM0 channel 0
 backend = "auto"
-# Adafruit 1967 uses an SG90/SG92. 1000-2000 us is its safe travel; 500-2400 drives the
-# horn into the bracket and stalls it. 1500 us (servo 90) is the level pose it was assembled at.
-min_pulse_us = 1000
-max_pulse_us = 2000
-level_servo_deg = 90.0     # servo angle where the camera looks level (elevation 0)
-direction = -1             # on this kit, a larger servo angle tilts down into the pan body
-min_elevation_deg = -90.0  # full servo travel with level_servo_deg 90 and direction -1 (servo 180)
-max_elevation_deg = 90.0   # servo 0. Press Ctrl+C during the test if the plate hits the bracket
-scan_elevations = [-40.0, 0.0, 45.0]
-scan_dwell_s = 1.0         # pause at each scan position for sharp frames; 0 sweeps continuously
-scan_speed_dps = 60.0      # tilt speed while scanning
-max_speed_dps = 120.0      # tilt speed while following a drone
-deadband_deg = 1.5         # ignore elevation changes smaller than this while following
+servo_type = "continuous"  # "continuous" (360° SG90) or "positional" (180° SG90)
+stop_pulse_us = 1500       # neutral pulse for continuous servo
+spin_offset_us = 130       # pulse offset while turning (1370 us up, 1630 us down)
+turn_rate_dps = 120.0      # calibrated deg/s at spin_offset_us: raise if it turns >90°, lower if <90°
+down_speed_ratio = 1.0     # set e.g. 1.05 if gravity makes downward tilt slightly faster over time
+start_elevation_deg = 0.0  # start with camera level (0°); parks back here on stop/restart
+direction = -1             # -1: <1500 us tilts up (CCW), >1500 us tilts down (CW); set 1 to flip
+min_elevation_deg = 0.0    # horizon
+max_elevation_deg = 90.0   # zenith (straight up)
+scan_elevations = [0.0, 45.0, 90.0]
+scan_dwell_s = 1.0         # pause (motor stopped, 0 us) at each scan angle for sharp frames
+deadband_deg = 2.0         # ignore elevation changes smaller than this while following
 min_confidence = 0.4       # detector confidence needed to lock on
 lost_after_s = 2.0         # go back to scanning after this long without a detection
+# Only used if servo_type = "positional":
+min_pulse_us = 1000
+max_pulse_us = 2000
+level_servo_deg = 90.0
+scan_speed_dps = 60.0
+max_speed_dps = 120.0
 
 [camera]
 # Raspberry Pi Camera v2 (IMX219), streamed as MJPEG at http://<pi>:8765/camera.mjpg
@@ -120,6 +128,13 @@ blades = 3                 # propeller blades, to turn BPF into motor RPM
 # approximate (it depends on the input gain set in alsamixer or Windows), so check it against a
 # reference SPL meter or a 94 dB calibrator and adjust until the readings match.
 spl_offset_db = 0.0
+# Sliding-window log-mel CNN (cnn/CNN_live.py + cnn/drone_cnn_4class.pth) run on the
+# measurement microphone stream and shown on the LCD and dashboard spectrogram.
+cnn_enabled = true
+cnn_model = "cnn/drone_cnn_4class.pth"
+cnn_window_s = 1.0         # 1.0 s audio window resampled to 22.05 kHz -> 64-band log-mel
+cnn_hop_s = 0.5            # run CNN classification every 0.5 s
+cnn_confidence = 0.55      # minimum "Drone" class probability to flag a drone
 
 [cloud]
 # Each locked drone sample (the same rows as logs/drone_track.csv) is uploaded to Supabase.
@@ -127,7 +142,7 @@ spl_offset_db = 0.0
 #   SUPABASE_KEY=...
 # Test with: python -m doa_tracker --cloud-test
 enabled = true
-url = "https://cpprovvhjlyiyjhllvzg.supabase.co"
+url = "https://hglsoczffxraghciyawr.supabase.co"
 table = "detections"
 bucket = "photos"
 device_id = "drone-detector-1"
