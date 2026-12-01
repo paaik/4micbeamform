@@ -4,10 +4,9 @@ Can be run standalone from a microphone (`python cnn/CNN_live.py`) or imported b
 `doa_tracker.acoustic` to classify the Raspberry Pi's USB measurement microphone
 stream for the LCD and web dashboard spectrogram.
 
-Uses CPU-only `torch` (`torch==2.6.0+cpu`) with a lightweight built-in Slaney
-mel filterbank so heavy packages (`nvidia-cudnn`, `librosa`, `numba`, `scipy`)
-do not need to be installed on the Raspberry Pi. Uses `librosa` automatically
-if it happens to be installed (e.g. on a laptop).
+Uses CPU-only `torch` (`torch==2.6.0+cpu`) with a built-in Slaney-normalized
+mel filterbank in pure NumPy so heavy/fragile transitive packages (`librosa`,
+`numba`, `coverage`, `scipy`, `nvidia-cudnn`) are never imported.
 """
 
 from __future__ import annotations
@@ -23,11 +22,6 @@ try:
     torch.set_num_threads(min(2, max(1, torch.get_num_threads())))
 except Exception:
     pass
-
-try:
-    import librosa as _librosa
-except ImportError:
-    _librosa = None
 
 # ==============================
 # CONFIG
@@ -88,8 +82,6 @@ def resample_audio(y: np.ndarray, orig_sr: int, target_sr: int = SAMPLE_RATE) ->
     samples = np.asarray(y, dtype=np.float32)
     if orig_sr == target_sr or samples.size == 0:
         return samples
-    if _librosa is not None:
-        return _librosa.resample(samples, orig_sr=orig_sr, target_sr=target_sr).astype(np.float32)
     target_len = max(1, int(round(len(samples) * target_sr / orig_sr)))
     spec = np.fft.rfft(samples)
     out_bins = target_len // 2 + 1
@@ -106,25 +98,19 @@ def make_melspec(y: np.ndarray, sr: int = SAMPLE_RATE,
                  n_fft: int = N_FFT, hop_length: int = HOP_LENGTH, n_mels: int = N_MELS) -> np.ndarray:
     """64-band standardized log-mel spectrogram matching `Full_training_pipeline.py`."""
     samples = resample_audio(y, sr, SAMPLE_RATE) if sr != SAMPLE_RATE else np.asarray(y, dtype=np.float32)
-    if _librosa is not None:
-        mel = _librosa.feature.melspectrogram(
-            y=samples, sr=SAMPLE_RATE, n_fft=n_fft, hop_length=hop_length, n_mels=n_mels
-        )
-        logmel = _librosa.power_to_db(mel, ref=np.max)
-    else:
-        key = (SAMPLE_RATE, n_fft, n_mels)
-        if key not in _MEL_BASIS_CACHE:
-            idx = np.arange(n_fft, dtype=np.float32)
-            window = 0.5 - 0.5 * np.cos(2.0 * np.pi * idx / n_fft)
-            _MEL_BASIS_CACHE[key] = (_slaney_mel_basis(SAMPLE_RATE, n_fft, n_mels), window)
-        basis, window = _MEL_BASIS_CACHE[key]
-        padded = np.pad(samples, n_fft // 2, mode="constant")
-        frames = np.lib.stride_tricks.sliding_window_view(padded, n_fft)[::hop_length]
-        power = np.abs(np.fft.rfft(frames * window, axis=-1)) ** 2
-        mel = basis @ power.T
-        ref = max(float(mel.max()), 1e-10)
-        logmel = 10.0 * np.log10(np.maximum(mel, 1e-10)) - 10.0 * np.log10(ref)
-        logmel = np.maximum(logmel, logmel.max() - 80.0)
+    key = (SAMPLE_RATE, n_fft, n_mels)
+    if key not in _MEL_BASIS_CACHE:
+        idx = np.arange(n_fft, dtype=np.float32)
+        window = 0.5 - 0.5 * np.cos(2.0 * np.pi * idx / n_fft)
+        _MEL_BASIS_CACHE[key] = (_slaney_mel_basis(SAMPLE_RATE, n_fft, n_mels), window)
+    basis, window = _MEL_BASIS_CACHE[key]
+    padded = np.pad(samples, n_fft // 2, mode="constant")
+    frames = np.lib.stride_tricks.sliding_window_view(padded, n_fft)[::hop_length]
+    power = np.abs(np.fft.rfft(frames * window, axis=-1)) ** 2
+    mel = basis @ power.T
+    ref = max(float(mel.max()), 1e-10)
+    logmel = 10.0 * np.log10(np.maximum(mel, 1e-10)) - 10.0 * np.log10(ref)
+    logmel = np.maximum(logmel, logmel.max() - 80.0)
     return ((logmel - logmel.mean()) / (logmel.std() + 1e-6)).astype(np.float32)
 
 
@@ -180,10 +166,10 @@ class LiveDroneCNN:
         self.conf_threshold = float(conf_threshold)
         self.window_s = float(window_s)
         self.hop_s = float(hop_s)
-        self.backend = "pytorch" + ("+librosa" if _librosa is not None else "+cpu")
+        self.backend = "pytorch+cpu"
 
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        checkpoint = torch.load(self.model_path, map_location=self.device, weights_only=False)
+        checkpoint = torch.load(self.model_path, map_location=self.device, weights_only=True)
         self.class_names = _resolve_classes(checkpoint, data_mel_dir)
         state_dict = checkpoint["model_state_dict"] if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint else checkpoint
         self.model = DroneCNN(len(self.class_names))
