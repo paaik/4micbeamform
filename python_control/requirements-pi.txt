@@ -1,6 +1,7 @@
 # Installed into a venv created with --system-site-packages, so lgpio, spidev and numpy
 # come from apt (python3-lgpio, python3-spidev, python3-numpy). See deploy/install_pi.sh.
-# Keep numpy < 2 so system apt packages (python3-picamera2) remain ABI-compatible.
+# Use PyTorch's CPU-only wheel index so ARM64 NVIDIA CUDA/cuDNN packages are never pulled.
+--extra-index-url https://download.pytorch.org/whl/cpu
 numpy<2
 pyusb>=1.2.1
 smbus2>=0.4.3
@@ -8,5 +9,4 @@ Adafruit-Blinka>=8.20.0
 adafruit-circuitpython-rgb-display>=3.4.0
 Pillow>=9.4.0
 sounddevice>=0.4.6
-torch
-librosa>=0.10.0
+torch==2.6.0+cpu

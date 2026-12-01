@@ -1,8 +1,13 @@
-"""Live sliding-window PyTorch + librosa CNN drone detector on 64-band log-mel spectrograms.
+"""Live sliding-window PyTorch CNN drone detector on 64-band log-mel spectrograms.
 
 Can be run standalone from a microphone (`python cnn/CNN_live.py`) or imported by
 `doa_tracker.acoustic` to classify the Raspberry Pi's USB measurement microphone
 stream for the LCD and web dashboard spectrogram.
+
+Uses CPU-only `torch` (`torch==2.6.0+cpu`) with a lightweight built-in Slaney
+mel filterbank so heavy packages (`nvidia-cudnn`, `librosa`, `numba`, `scipy`)
+do not need to be installed on the Raspberry Pi. Uses `librosa` automatically
+if it happens to be installed (e.g. on a laptop).
 """
 
 from __future__ import annotations
@@ -10,10 +15,14 @@ from __future__ import annotations
 import queue
 from pathlib import Path
 
-import librosa
 import numpy as np
 import torch
 import torch.nn as nn
+
+try:
+    import librosa as _librosa
+except ImportError:
+    _librosa = None
 
 # ==============================
 # CONFIG
@@ -31,26 +40,86 @@ CNN_DIR = Path(__file__).resolve().parent
 DEFAULT_MODEL_PATH = CNN_DIR / "drone_cnn_4class.pth"
 DEFAULT_MEL_DIR = CNN_DIR / "audio_mels"
 
+_MEL_BASIS_CACHE: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]] = {}
+
 
 # ==============================
 # MEL SPECTROGRAM & RESAMPLING
 # ==============================
+def _slaney_mel_basis(sr: int = SAMPLE_RATE, n_fft: int = N_FFT, n_mels: int = N_MELS) -> np.ndarray:
+    """Exact Slaney-normalized mel filterbank matching `librosa.filters.mel`."""
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / f_sp
+    logstep = np.log(6.4) / 27.0
+
+    def hz_to_mel(freq: float) -> float:
+        if freq >= min_log_hz:
+            return float(min_log_mel + np.log(freq / min_log_hz) / logstep)
+        return float(freq / f_sp)
+
+    def mel_to_hz(mels: np.ndarray) -> np.ndarray:
+        freqs = f_sp * mels
+        mask = mels >= min_log_mel
+        return np.where(mask, min_log_hz * np.exp(logstep * (mels - min_log_mel)), freqs)
+
+    mels = np.linspace(hz_to_mel(0.0), hz_to_mel(sr / 2.0), n_mels + 2)
+    mel_f = mel_to_hz(mels)
+    fftfreqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    fdiff = np.diff(mel_f)
+    ramps = np.subtract.outer(mel_f, fftfreqs)
+    weights = np.zeros((n_mels, len(fftfreqs)), dtype=np.float32)
+    for i in range(n_mels):
+        lower = -ramps[i] / fdiff[i]
+        upper = ramps[i + 2] / fdiff[i + 1]
+        weights[i] = np.maximum(0.0, np.minimum(lower, upper))
+    enorm = 2.0 / (mel_f[2:n_mels + 2] - mel_f[:n_mels])
+    weights *= enorm[:, np.newaxis].astype(np.float32)
+    return weights
+
+
 def resample_audio(y: np.ndarray, orig_sr: int, target_sr: int = SAMPLE_RATE) -> np.ndarray:
     """Resample mono audio from `orig_sr` to `target_sr`."""
     samples = np.asarray(y, dtype=np.float32)
     if orig_sr == target_sr or samples.size == 0:
         return samples
-    return librosa.resample(samples, orig_sr=orig_sr, target_sr=target_sr).astype(np.float32)
+    if _librosa is not None:
+        return _librosa.resample(samples, orig_sr=orig_sr, target_sr=target_sr).astype(np.float32)
+    target_len = max(1, int(round(len(samples) * target_sr / orig_sr)))
+    spec = np.fft.rfft(samples)
+    out_bins = target_len // 2 + 1
+    new_spec = np.zeros(out_bins, dtype=spec.dtype)
+    keep = min(len(spec), out_bins)
+    new_spec[:keep] = spec[:keep]
+    if target_len % 2 == 0 and out_bins < len(spec):
+        new_spec[-1] = spec[out_bins - 1].real
+    out = np.fft.irfft(new_spec, n=target_len) * (target_len / len(samples))
+    return out.astype(np.float32)
 
 
 def make_melspec(y: np.ndarray, sr: int = SAMPLE_RATE,
                  n_fft: int = N_FFT, hop_length: int = HOP_LENGTH, n_mels: int = N_MELS) -> np.ndarray:
     """64-band standardized log-mel spectrogram matching `Full_training_pipeline.py`."""
     samples = resample_audio(y, sr, SAMPLE_RATE) if sr != SAMPLE_RATE else np.asarray(y, dtype=np.float32)
-    mel = librosa.feature.melspectrogram(
-        y=samples, sr=SAMPLE_RATE, n_fft=n_fft, hop_length=hop_length, n_mels=n_mels
-    )
-    logmel = librosa.power_to_db(mel, ref=np.max)
+    if _librosa is not None:
+        mel = _librosa.feature.melspectrogram(
+            y=samples, sr=SAMPLE_RATE, n_fft=n_fft, hop_length=hop_length, n_mels=n_mels
+        )
+        logmel = _librosa.power_to_db(mel, ref=np.max)
+    else:
+        key = (SAMPLE_RATE, n_fft, n_mels)
+        if key not in _MEL_BASIS_CACHE:
+            idx = np.arange(n_fft, dtype=np.float32)
+            window = 0.5 - 0.5 * np.cos(2.0 * np.pi * idx / n_fft)
+            _MEL_BASIS_CACHE[key] = (_slaney_mel_basis(SAMPLE_RATE, n_fft, n_mels), window)
+        basis, window = _MEL_BASIS_CACHE[key]
+        padded = np.pad(samples, n_fft // 2, mode="constant")
+        frames = np.lib.stride_tricks.sliding_window_view(padded, n_fft)[::hop_length]
+        power = np.abs(np.fft.rfft(frames * window, axis=-1)) ** 2
+        mel = basis @ power.T
+        ref = max(float(mel.max()), 1e-10)
+        logmel = 10.0 * np.log10(np.maximum(mel, 1e-10)) - 10.0 * np.log10(ref)
+        logmel = np.maximum(logmel, logmel.max() - 80.0)
     return ((logmel - logmel.mean()) / (logmel.std() + 1e-6)).astype(np.float32)
 
 
@@ -92,8 +161,6 @@ def _resolve_classes(checkpoint, data_mel_dir: Path | str | None) -> list[str]:
 class LiveDroneCNN:
     """Stateful sliding-window PyTorch CNN classifier for live mono audio streams."""
 
-    backend = "pytorch+librosa"
-
     def __init__(
         self,
         model_path: Path | str = DEFAULT_MODEL_PATH,
@@ -108,6 +175,7 @@ class LiveDroneCNN:
         self.conf_threshold = float(conf_threshold)
         self.window_s = float(window_s)
         self.hop_s = float(hop_s)
+        self.backend = "pytorch" + ("+librosa" if _librosa is not None else "+cpu")
 
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         checkpoint = torch.load(self.model_path, map_location=self.device, weights_only=False)
