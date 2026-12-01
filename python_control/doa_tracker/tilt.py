@@ -179,6 +179,8 @@ class TiltController:
         self.spin_started_at = None
         self.holding = False
         self.settled_at = None
+        self.confirm_streak = 0
+        self.confirm_elev = None
         self.arrived_target = self.target if abs(self.elevation - self.target) <= SETTLE_DEG else None
 
     def run(self, stop: threading.Event) -> None:
@@ -343,8 +345,19 @@ class TiltController:
         self.last_seq = result["seq"]
         detection = best_detection(result["detections"], self.cfg["min_confidence"])
         if detection is None:
+            self.confirm_streak = 0
+            self.confirm_elev = None
             return
         goal = max(self.cfg["min_elevation_deg"], min(self.cfg["max_elevation_deg"], detection["elevation_deg"]))
+        if self.mode != "track":
+            needed = max(1, int(self.cfg.get("confirm_frames", 2)))
+            if self.confirm_elev is not None and abs(goal - self.confirm_elev) <= 12.0:
+                self.confirm_streak += 1
+            else:
+                self.confirm_streak = 1
+            self.confirm_elev = goal
+            if self.confirm_streak < needed:
+                return
         azimuth = detection.get("azimuth_deg")
         entering_track = self.mode != "track"
         if entering_track:

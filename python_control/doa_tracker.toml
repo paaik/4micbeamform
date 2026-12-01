@@ -18,21 +18,21 @@ poll_hz = 20.0
 # "doa"       - DOA_VALUE, the whole-degree heading the LED ring shows
 # "processed" - speech-weighted DoA from AUDIO_MGR_SELECTED_AZIMUTHS
 source = "auto_beam"
-# Hold heading in a quiet room unless speech or a drone is active.
+# Hold heading in a quiet room unless speech (or a confirmed acoustic drone) is active.
 speech_only = true
-# Automatically switch to the XVF3800's free-running beam (AEC_AZIMUTH_VALUES[2]) whenever a drone
-# is heard/seen (XVF3800's speech VAD ignores steady propeller hum and freezes auto_beam).
+# Only switch to XVF3800's free-running beam when the USB measurement mic CONFIRMS a real drone
+# (confirmed BPF propeller harmonic comb or confirmed CNN drone). When no drone is on, all four
+# human-VAD anti-jitter protections stay 100% active.
 track_drones = true
-drone_cnn_prob = 0.30      # unlock drone beam tracking when CNN drone probability >= this
-drone_min_dbfs = -42.0     # unlock drone beam tracking when USB mic level >= this dBFS (0 = off)
+drone_min_dbfs = 0.0       # 0.0 = off (do not unlock on ordinary room loud sounds; rely on CNN/BPF confirmation)
 # Reject weak false VAD triggers (servo buzz / room murmur ~7e4; real speech is ~5e5-5e6+).
 min_speech_energy = 150000.0
-# Require a consistent direction (3 of 4 polls) before updating tracked_deg.
+# Require all polls across this window to agree within 20° before updating tracked_deg.
 confirm_s = 0.2
 # Circular smoothing (0 < smoothing <= 1) while following a continuous sound.
 smoothing = 0.35
 # Ignore beamformer updates while either pan or tilt servo moves + this decay tail (seconds).
-mute_during_servo_s = 0.3
+mute_during_servo_s = 0.5
 
 [dashboard]
 enabled = true
@@ -67,7 +67,8 @@ neg_turn_rate_dps = 240.0
 seam_hysteresis_deg = 10.0 # extra margin at 180° (max twist ±190°) so targets near 180° don't thrash
 center_azimuth_deg = 0.0   # array azimuth the camera faces at startup (shaft 0°)
 direction = 1              # -1 if CCW/CW pan direction is reversed
-# Keep false so pan azimuth is ALWAYS controlled by the XVF3800 beamformer (only tilt uses camera vision).
+# Startup state for the dashboard "Camera Lock" toggle (false = beamformer controls pan azimuth;
+# toggle ON on the dashboard anytime to let the camera center both azimuth and elevation on a drone).
 camera_assist = false
 # The pan-tilt camera is not at the array centre, so a sound's azimuth is not the heading
 # the camera must use. It sits this far along 0°, and this far toward 270° (right, looking along 0°).
@@ -76,8 +77,9 @@ camera_right_cm = 5.0
 # The sound is aimed as if it were this far from the array centre. Closer makes the offset
 # matter more; 0 ignores it. Set it near the range you expect drones at.
 sound_range_m = 10.0
-deadband_deg = 8.0         # ignore small heading jitters (camera HFOV is 62.2°; prevents open-loop drift)
-min_move_deg = 6.0         # minimum step (>= 1 full 20 ms 50 Hz PWM cycle) so micro-pulses never drift
+deadband_deg = 8.0         # ignore small acoustic heading jitters (prevents open-loop drift)
+camera_deadband_deg = 4.0  # tighter centering deadband when Camera Lock is ON
+min_move_deg = 6.0         # minimum acoustic step (>= 1 full 20 ms 50 Hz PWM cycle)
 move_cooldown_s = 0.35     # minimum pause between continuous-pan moves
 # Only used if servo_type = "positional":
 min_pulse_us = 500
@@ -106,7 +108,8 @@ scan_speed_dps = 90.0      # tilt speed while scanning (45° step in 0.5 s)
 max_speed_dps = 120.0      # tilt speed while following a drone
 deadband_deg = 2.0         # ignore elevation changes smaller than this while following
 release_after_s = 0.3      # turn off tilt PWM once settled so the SG90 doesn't buzz near the mics (0 = keep holding)
-min_confidence = 0.4       # detector confidence needed to lock on
+min_confidence = 0.45      # detector confidence needed to lock on
+confirm_frames = 2         # require 2 consistent YOLO detections before locking tilt (blocks 1-frame flickers)
 lost_after_s = 2.0         # go back to scanning after this long without a detection
 # Only used if servo_type = "continuous":
 stop_pulse_us = 1500
@@ -125,6 +128,11 @@ hflip = true               # this camera is mounted upside down; both flips turn
 vflip = true
 hfov_deg = 62.2            # IMX219 field of view, used to turn box positions into angles
 vfov_deg = 48.8
+# Reject oversized ceiling / wall / trim false detections (a real drone is never 90% of the screen):
+max_box_area = 0.35        # discard boxes covering > 35% of the frame area
+max_box_dim = 0.65         # discard boxes wider or taller than 65% of the frame
+min_box_dim = 0.015        # discard tiny speck noise < 1.5% of the frame
+max_aspect_ratio = 5.0     # discard thin ceiling-molding / light-bar strips (w/h or h/w > 5)
 
 [acoustic]
 # USB measurement microphone: live spectrogram on the dashboard, and a drone flag when a
@@ -158,7 +166,8 @@ cnn_enabled = true
 cnn_model = "cnn/drone_cnn_4class.pth"
 cnn_window_s = 1.0         # 1.0 s audio window resampled to 22.05 kHz -> 64-band log-mel
 cnn_hop_s = 0.5            # run CNN classification every 0.5 s
-cnn_confidence = 0.55      # minimum "Drone" class probability to flag a drone
+cnn_confidence = 0.65      # minimum "Drone" class probability per hop
+cnn_confirm_hops = 2       # require 2 consecutive Drone hops (1.0 s) to avoid brief room-noise false triggers
 
 [cloud]
 # Each locked drone sample (the same rows as logs/drone_track.csv) is uploaded to Supabase.

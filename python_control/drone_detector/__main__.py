@@ -103,10 +103,17 @@ def load_detector(args):
         result = model.predict(image, conf=args.conf, imgsz=args.imgsz, device=args.device,
                                classes=class_ids, verbose=False)[0]
         boxes = result.boxes
-        found = [
-            {"label": names[int(c)], "confidence": float(p), "box": [float(v) for v in xyxy]}
-            for xyxy, p, c in zip(boxes.xyxyn.tolist(), boxes.conf.tolist(), boxes.cls.tolist())
-        ]
+        found = []
+        for xyxy, p, c in zip(boxes.xyxyn.tolist(), boxes.conf.tolist(), boxes.cls.tolist()):
+            x1, y1, x2, y2 = (float(v) for v in xyxy)
+            bw, bh = max(0.0, x2 - x1), max(0.0, y2 - y1)
+            if bw < args.min_dim or bh < args.min_dim:
+                continue
+            if bw > args.max_dim or bh > args.max_dim or (bw * bh) > args.max_area:
+                continue
+            if max(bw / max(bh, 1e-6), bh / max(bw, 1e-6)) > args.max_aspect:
+                continue
+            found.append({"label": names[int(c)], "confidence": float(p), "box": [x1, y1, x2, y2]})
         found.sort(key=lambda det: det["confidence"], reverse=True)
         return found
 
@@ -132,7 +139,15 @@ def parse_args(argv):
     parser.add_argument("--pi", default="http://raspberrypi.local:8765", help="tracker dashboard URL on the Pi")
     parser.add_argument("--weights", default=str(DEFAULT_WEIGHTS), help="YOLO weights (default: camera_detect/best.pt)")
     parser.add_argument("--classes", nargs="+", help="only report these class names (default: all)")
-    parser.add_argument("--conf", type=float, default=0.25, help="minimum confidence to report (default 0.25)")
+    parser.add_argument("--conf", type=float, default=0.35, help="minimum confidence to report (default 0.35)")
+    parser.add_argument("--max-area", type=float, default=0.35,
+                        help="reject boxes covering more than this fraction of the frame (default 0.35; blocks ceiling false positives)")
+    parser.add_argument("--max-dim", type=float, default=0.65,
+                        help="reject boxes wider or taller than this fraction of the frame (default 0.65)")
+    parser.add_argument("--min-dim", type=float, default=0.015,
+                        help="reject tiny speck boxes smaller than this fraction of the frame (default 0.015)")
+    parser.add_argument("--max-aspect", type=float, default=5.0,
+                        help="reject elongated strip boxes with aspect ratio above this (default 5.0)")
     parser.add_argument("--imgsz", type=int, default=640, help="model input size (default 640)")
     parser.add_argument("--device", default=None, help="'cpu', '0' for the first CUDA GPU, ... (default: auto)")
     parser.add_argument("--show", action="store_true", help="also show the annotated stream in a window")

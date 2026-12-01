@@ -127,11 +127,21 @@
   #camera .frame { position: relative; aspect-ratio: 4 / 3; background: #000; }
   #camera img, #camera canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   #camera .cam-bar {
-    display: flex; justify-content: space-between; gap: 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
     padding: 6px 10px; font-size: 11px; color: var(--muted);
     font-variant-numeric: tabular-nums;
   }
   #cam-mode.track { color: var(--ok); font-weight: 650; }
+  .lock-pill {
+    margin: 0; padding: 2px 9px; border-radius: 999px; font-size: 11px;
+    font-weight: 600; letter-spacing: 0.04em; border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.03); color: var(--muted); cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, color 0.15s; white-space: nowrap;
+  }
+  .lock-pill:hover { border-color: #55647c; color: var(--text); }
+  .lock-pill.armed { color: var(--amber); border-color: rgba(255, 176, 32, 0.65); background: rgba(255, 176, 32, 0.10); }
+  .lock-pill.tracking { color: #0b2418; background: var(--ok); border-color: var(--ok); }
+  .lock-pill:disabled { opacity: 0.55; cursor: wait; }
   #cam-empty {
     position: absolute; inset: 0; display: grid; place-items: center;
     color: var(--muted); font-size: 12px; text-align: center; padding: 12px;
@@ -237,7 +247,11 @@
       <canvas id="cam-boxes"></canvas>
       <div id="cam-empty">Waiting for the camera</div>
     </div>
-    <div class="cam-bar"><span id="cam-mode">—</span><span id="cam-info">—</span></div>
+    <div class="cam-bar">
+      <span id="cam-mode">—</span>
+      <button id="cam-lock-mini" class="lock-pill" type="button" title="Toggle 2-axis camera lock (pan + tilt)">Cam Lock: Off</button>
+      <span id="cam-info">—</span>
+    </div>
   </div>
   <section id="acoustic" hidden>
     <div class="ac-bar">
@@ -291,6 +305,10 @@
 
     <h2>Drone (camera)</h2>
     <table>
+      <tr>
+        <td>Camera lock (pan + tilt)</td>
+        <td><button id="cam-lock-btn" class="lock-pill" type="button" title="When ON, camera centers both azimuth and elevation on a detected drone">Off · Beamformer</button></td>
+      </tr>
       <tr><td>Detector</td><td id="det-state">—</td></tr>
       <tr><td>Detections</td><td id="det-count">—</td></tr>
       <tr><td>Locked on</td><td id="det-lock">—</td></tr>
@@ -364,9 +382,42 @@ function fmtEnergy(value) {
 
 const SOURCE_NAMES = {
   auto_beam: "Auto-select beam",
+  free_beam: "Free-running beam",
   doa: "DOA_VALUE",
   processed: "Processed DoA",
 };
+
+let cameraLockPending = false;
+async function toggleCameraLock(event) {
+  if (event) event.stopPropagation();
+  if (cameraLockPending) return;
+  cameraLockPending = true;
+  const btn = document.getElementById("cam-lock-btn");
+  const mini = document.getElementById("cam-lock-mini");
+  btn.disabled = true;
+  mini.disabled = true;
+  try {
+    const res = await fetch("/api/camera_lock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ toggle: true }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (latest) {
+        latest.controls = Object.assign({}, latest.controls || {}, { camera_lock: !!data.camera_lock });
+        applyModules(latest);
+      }
+    }
+  } catch (_err) {
+  } finally {
+    cameraLockPending = false;
+    btn.disabled = false;
+    mini.disabled = false;
+  }
+}
+document.getElementById("cam-lock-btn").addEventListener("click", toggleCameraLock);
+document.getElementById("cam-lock-mini").addEventListener("click", toggleCameraLock);
 
 function moduleText(status, readyText) {
   if (!status) return "—";
@@ -423,6 +474,15 @@ function applyVision(modules, servo) {
   const online = !!vision.detector_online;
   const detections = online ? (vision.detections || []) : [];
   const lock = tilt.mode === "track" ? tilt.lock : null;
+  const controls = (latest && latest.controls) || {};
+  const camLockOn = controls.camera_lock !== undefined ? !!controls.camera_lock : !!(servo && servo.camera_lock);
+  const camTrackingBoth = camLockOn && (!!lock || (servo && servo.source === "camera"));
+  const lockBtn = document.getElementById("cam-lock-btn");
+  const miniBtn = document.getElementById("cam-lock-mini");
+  lockBtn.className = "lock-pill" + (camTrackingBoth ? " tracking" : (camLockOn ? " armed" : ""));
+  lockBtn.textContent = camTrackingBoth ? "ON · Tracking Pan+Tilt" : (camLockOn ? "ON · Armed" : "Off · Beamformer");
+  miniBtn.className = "lock-pill" + (camTrackingBoth ? " tracking" : (camLockOn ? " armed" : ""));
+  miniBtn.textContent = camTrackingBoth ? "Cam Lock: Tracking" : (camLockOn ? "Cam Lock: Armed" : "Cam Lock: Off");
   const outOfReach = servo && servo.end === "parked" ? "Sound is outside the camera's range; parked"
     : (servo && servo.end === "rear" ? "Sound is behind the camera" : null);
 

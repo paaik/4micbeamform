@@ -113,7 +113,7 @@ def main(argv=None) -> int:
             log.error("Servo test failed: %s", exc)
             return 1
 
-    state = SharedState()
+    state = SharedState(camera_lock=settings["servo"]["camera_assist"])
     stop = threading.Event()
     workers = [threading.Thread(target=DoaPoller(settings["device"], settings["tracking"], state).run,
                                 args=(stop,), name="poller")]

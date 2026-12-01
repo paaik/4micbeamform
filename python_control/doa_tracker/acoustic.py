@@ -314,6 +314,7 @@ class AcousticModule:
         self.cnn_result = None
         self.cnn_detected = False
         self.cnn_since = None
+        self.cnn_streak = 0
         if self.cfg.get("cnn_enabled", True):
             try:
                 self.cnn = load_cnn_detector(self.cfg)
@@ -397,6 +398,7 @@ class AcousticModule:
         self.cnn_result = None
         self.cnn_detected = False
         self.cnn_since = None
+        self.cnn_streak = 0
         self.analyzer = Analyzer(self.cfg, self.rate, cnn=self.cnn, on_cnn_error=self._handle_cnn_error)
         self.hub.reset({
             "device": self.device,
@@ -459,7 +461,12 @@ class AcousticModule:
             was_drone = self.cnn_detected
             was_empty = self.cnn_result is None
             self.cnn_result = cnn_step
-            self.cnn_detected = bool(cnn_step["is_drone"])
+            if cnn_step["is_drone"]:
+                self.cnn_streak += 1
+            else:
+                self.cnn_streak = 0
+            needed_hops = max(1, int(self.cfg.get("cnn_confirm_hops", 2)))
+            self.cnn_detected = self.cnn_streak >= needed_hops
             if self.cnn_detected and not was_drone:
                 self.cnn_since = now
                 cnn_changed = True
@@ -551,5 +558,6 @@ class AcousticModule:
         self.cnn_result = None
         self.cnn_detected = False
         self.cnn_since = None
+        self.cnn_streak = 0
         while not self.audio.empty():
             self.audio.get_nowait()

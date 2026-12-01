@@ -438,6 +438,7 @@ class ServoController:
         self.holding = False
         self.last_move = 0.0
         self.last_stop_t = -math.inf
+        self.last_stop_wall_t = 0.0
         self.last_attempt = -math.inf
         self.error = None
 
@@ -488,43 +489,77 @@ class ServoController:
             log.info("Servo on GPIO%d via %s", self.cfg["gpio"], self.driver.name)
             self._send_positional()
 
-    def _goal_azimuth(self):
-        """The camera's drone azimuth while the tilt is locked on (camera_assist), else the sound direction."""
-        if self.cfg["camera_assist"]:
+    def _camera_lock_enabled(self) -> bool:
+        if hasattr(self.state, "camera_lock"):
+            return bool(self.state.camera_lock())
+        return bool(self.cfg["camera_assist"])
+
+    def _goal_target(self):
+        """Return (azimuth_deg, source, lock_detection)."""
+        if self._camera_lock_enabled():
             tilt = self.state.module("tilt") or {}
             lock = tilt.get("lock") if tilt.get("mode") == "track" else None
+            if lock is None and not tilt.get("enabled", True):
+                vision = self.state.module("vision") or {}
+                if vision.get("detector_online") and (vision.get("age_s") or 0.0) <= 2.0:
+                    dets = [d for d in (vision.get("detections") or [])
+                            if d.get("confidence", 0.0) >= 0.4 and d.get("azimuth_deg") is not None]
+                    if dets:
+                        lock = max(dets, key=lambda d: d["confidence"])
             if lock and lock.get("azimuth_deg") is not None:
-                return lock["azimuth_deg"], "camera"
+                return lock["azimuth_deg"], "camera", lock
         tracked = self.state.latest().get("tracked_deg")
         if tracked is None:
-            return None, "sound"
-        return camera_look_azimuth(tracked, self.cfg), "sound"
+            return None, "sound", None
+        return camera_look_azimuth(tracked, self.cfg), "sound", None
+
+    def _goal_azimuth(self):
+        azimuth, source, _lock = self._goal_target()
+        return azimuth, source
 
     def _step(self, now: float, elapsed: float) -> float:
         if self.continuous and self.driver is not None:
             self._integrate_spin(now)
 
-        azimuth, source = self._goal_azimuth()
+        azimuth, source, lock = self._goal_target()
+        entering_camera = source == "camera" and self.source != "camera"
         if source != self.source:
             log.info("Pan servo now following the %s", "drone in the camera image" if source == "camera" else "sound")
             self.source = source
 
         if self.continuous:
             if azimuth is not None and self.spin_dir == 0:
-                cooldown = float(self.cfg.get("move_cooldown_s", 0.35))
-                min_step = max(float(self.cfg["deadband_deg"]), float(self.cfg.get("min_move_deg", 6.0)))
-                if (now - self.last_stop_t) >= cooldown:
-                    goal = unwrap_pan_shaft(azimuth, self.shaft_deg, self.cfg)
-                    if abs(goal - self.shaft_deg) >= min_step:
-                        self.target_shaft = goal
-                        self.arrived_target = None
+                if source == "camera":
+                    cam_deadband = float(self.cfg.get("camera_deadband_deg", 4.0))
+                    min_step = max(3.0, cam_deadband)
+                    frame_t = None if lock is None else lock.get("frame_t")
+                    fresh_frame = (
+                        entering_camera
+                        or frame_t is None
+                        or frame_t >= self.last_stop_wall_t
+                        or (time.time() - self.last_stop_wall_t) > 0.6
+                    )
+                    if fresh_frame and (now - self.last_stop_t) >= 0.18:
+                        goal = unwrap_pan_shaft(azimuth, self.shaft_deg, self.cfg)
+                        if abs(goal - self.shaft_deg) >= min_step:
+                            self.target_shaft = goal
+                            self.arrived_target = None
+                else:
+                    cooldown = float(self.cfg.get("move_cooldown_s", 0.35))
+                    min_step = max(float(self.cfg["deadband_deg"]), float(self.cfg.get("min_move_deg", 6.0)))
+                    if (now - self.last_stop_t) >= cooldown:
+                        goal = unwrap_pan_shaft(azimuth, self.shaft_deg, self.cfg)
+                        if abs(goal - self.shaft_deg) >= min_step:
+                            self.target_shaft = goal
+                            self.arrived_target = None
             if self.driver is None:
                 return 1.0 / UPDATE_HZ
             return self._step_continuous()
 
         if azimuth is not None:
             goal, end = aim(azimuth, self.cfg, self.end)
-            if end != self.end or abs(goal - self.target) >= self.cfg["deadband_deg"]:
+            deadband = float(self.cfg.get("camera_deadband_deg", 4.0)) if source == "camera" else float(self.cfg["deadband_deg"])
+            if end != self.end or abs(goal - self.target) >= deadband:
                 self.target, self.end = goal, end
         if self.driver is None:
             return 1.0 / UPDATE_HZ
@@ -568,6 +603,7 @@ class ServoController:
         self.spin_started_at = None
         self.holding = False
         self.last_stop_t = time.monotonic()
+        self.last_stop_wall_t = time.time()
 
     def _start_spin(self, want_dir: int) -> None:
         pulse = pan_spin_pulse_us(want_dir > 0, self.cfg)
@@ -587,7 +623,12 @@ class ServoController:
         limit = pan_twist_limit_deg(self.cfg)
         self.target_shaft = max(-limit, min(limit, self.target_shaft))
         delta = self.target_shaft - self.shaft_deg
-        settle = max(2.5, float(self.cfg["deadband_deg"]))
+        active_deadband = (
+            float(self.cfg.get("camera_deadband_deg", 4.0))
+            if self.source == "camera"
+            else float(self.cfg["deadband_deg"])
+        )
+        settle = max(2.5, active_deadband)
         at_limit = (delta > 0 and self.shaft_deg >= limit - 1e-3) or (delta < 0 and self.shaft_deg <= -limit + 1e-3)
 
         if self.spin_dir != 0:
@@ -665,6 +706,7 @@ class ServoController:
             self.spin_started_at = None
 
     def _report(self) -> None:
+        cam_lock = self._camera_lock_enabled()
         if self.continuous:
             self.state.set_module("servo", {
                 "enabled": True,
@@ -676,6 +718,7 @@ class ServoController:
                 "pointing_deg": round(shaft_to_azimuth(self.shaft_deg, self.cfg), 1),
                 "end": "front",
                 "source": self.source,
+                "camera_lock": cam_lock,
                 "holding": self.spin_dir != 0,
                 "error": self.error,
             })
@@ -690,6 +733,7 @@ class ServoController:
             "pointing_deg": round(pointing_azimuth(self.angle, self.cfg, self.end == "rear"), 1),
             "end": self.end,
             "source": self.source,
+            "camera_lock": cam_lock,
             "holding": self.holding,
             "error": self.error,
         })

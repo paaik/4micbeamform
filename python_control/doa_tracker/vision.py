@@ -28,6 +28,10 @@ class FrameHub:
     def __init__(self, camera: dict, state):
         self.hfov = camera["hfov_deg"]
         self.vfov = camera["vfov_deg"]
+        self.max_box_area = float(camera.get("max_box_area", 0.35))
+        self.max_box_dim = float(camera.get("max_box_dim", 0.65))
+        self.min_box_dim = float(camera.get("min_box_dim", 0.015))
+        self.max_aspect_ratio = float(camera.get("max_aspect_ratio", 5.0))
         self.state = state
         self._cond = threading.Condition()
         self._lock = threading.Lock()
@@ -47,6 +51,7 @@ class FrameHub:
             "t": time.time(),
             "elevation_deg": self.pose.get("elevation_deg"),
             "tilt_moving": self.pose.get("moving", False),
+            "pan_moving": bool(servo.get("holding")),
             "azimuth_deg": facing,
         }
         with self._cond:
@@ -81,6 +86,13 @@ class FrameHub:
         detections = []
         for box in boxes[:MAX_BOXES]:
             x1, y1, x2, y2 = (min(1.0, max(0.0, float(v))) for v in box["box"])
+            bw, bh = max(0.0, x2 - x1), max(0.0, y2 - y1)
+            if bw < self.min_box_dim or bh < self.min_box_dim:
+                continue
+            if bw > self.max_box_dim or bh > self.max_box_dim or (bw * bh) > self.max_box_area:
+                continue
+            if max(bw / max(bh, 1e-6), bh / max(bw, 1e-6)) > self.max_aspect_ratio:
+                continue
             cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
             elevation = azimuth = None
             if meta["elevation_deg"] is not None:
@@ -93,6 +105,8 @@ class FrameHub:
                 "box": [round(v, 4) for v in (x1, y1, x2, y2)],
                 "elevation_deg": None if elevation is None else round(elevation, 2),
                 "azimuth_deg": None if azimuth is None else round(azimuth, 2),
+                "frame_t": meta["t"],
+                "pan_moving": meta["pan_moving"],
             })
         detections.sort(key=lambda d: d["confidence"], reverse=True)
 
@@ -100,9 +114,11 @@ class FrameHub:
         result = {
             "seq": seq,
             "received": now,
+            "frame_t": meta["t"],
             "frame_age_s": round(time.time() - meta["t"], 3),
             "frame_elevation_deg": meta["elevation_deg"],
             "tilt_moving": meta["tilt_moving"],
+            "pan_moving": meta["pan_moving"],
             "detections": detections,
             "model": str(payload.get("model", ""))[:80],
             "inference_ms": payload.get("inference_ms"),
@@ -112,7 +128,7 @@ class FrameHub:
             self.result = result
             self._posts.append(now)
         self.state.set_module("vision", self.status(), notify=True)
-        tracked = next((d for d in detections if d["elevation_deg"] is not None), None)
+        tracked = next((d for d in detections if d["elevation_deg"] is not None or d["azimuth_deg"] is not None), None)
         return {"ok": True, "detections": len(detections), "tracked": tracked}
 
     def latest_result(self):

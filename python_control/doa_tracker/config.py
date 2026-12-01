@@ -21,12 +21,12 @@ DEFAULTS = {
         "source": "auto_beam",
         "speech_only": True,
         "track_drones": True,
-        "drone_cnn_prob": 0.30,
-        "drone_min_dbfs": -42.0,
+        "drone_cnn_prob": 0.65,
+        "drone_min_dbfs": 0.0,
         "min_speech_energy": 150000.0,
         "confirm_s": 0.2,
         "smoothing": 0.35,
-        "mute_during_servo_s": 0.3,
+        "mute_during_servo_s": 0.5,
     },
     "dashboard": {
         "enabled": True,
@@ -60,6 +60,7 @@ DEFAULTS = {
         "camera_right_cm": 5.0,
         "sound_range_m": 10.0,
         "deadband_deg": 8.0,
+        "camera_deadband_deg": 4.0,
         "min_move_deg": 6.0,
         "move_cooldown_s": 0.35,
         "max_speed_dps": 300.0,
@@ -87,7 +88,8 @@ DEFAULTS = {
         "max_speed_dps": 120.0,
         "deadband_deg": 2.0,
         "release_after_s": 0.3,
-        "min_confidence": 0.4,
+        "min_confidence": 0.45,
+        "confirm_frames": 2,
         "lost_after_s": 2.0,
     },
     "camera": {
@@ -100,6 +102,10 @@ DEFAULTS = {
         "vflip": True,
         "hfov_deg": 62.2,
         "vfov_deg": 48.8,
+        "max_box_area": 0.35,
+        "max_box_dim": 0.65,
+        "min_box_dim": 0.015,
+        "max_aspect_ratio": 5.0,
     },
     "acoustic": {
         "enabled": True,
@@ -124,7 +130,8 @@ DEFAULTS = {
         "cnn_model": "cnn/drone_cnn_4class.pth",
         "cnn_window_s": 1.0,
         "cnn_hop_s": 0.5,
-        "cnn_confidence": 0.55,
+        "cnn_confidence": 0.65,
+        "cnn_confirm_hops": 2,
     },
     "cloud": {
         "enabled": False,
@@ -231,6 +238,8 @@ def validate(settings: dict) -> None:
             raise ValueError("servo.seam_hysteresis_deg must be 0-45 degrees")
         if not 0.0 <= pan["min_move_deg"] <= 45.0:
             raise ValueError("servo.min_move_deg must be 0-45 degrees")
+        if not 0.5 <= pan["camera_deadband_deg"] <= 45.0:
+            raise ValueError("servo.camera_deadband_deg must be 0.5-45 degrees")
         if not 0.0 <= pan["move_cooldown_s"] <= 5.0:
             raise ValueError("servo.move_cooldown_s must be 0-5 seconds")
 
@@ -262,6 +271,8 @@ def validate(settings: dict) -> None:
         raise ValueError("tilt.scan_elevations must be a non-empty list within min/max_elevation_deg")
     if tilt["scan_speed_dps"] <= 0 or tilt["scan_dwell_s"] < 0 or tilt["lost_after_s"] <= 0 or tilt["release_after_s"] < 0:
         raise ValueError("tilt.scan_speed_dps and lost_after_s must be positive; scan_dwell_s and release_after_s not negative")
+    if not isinstance(tilt["confirm_frames"], int) or tilt["confirm_frames"] < 1:
+        raise ValueError("tilt.confirm_frames must be an integer >= 1")
 
     camera = settings["camera"]
     if not (64 <= camera["width"] <= 3280 and 64 <= camera["height"] <= 2464):
@@ -270,6 +281,10 @@ def validate(settings: dict) -> None:
         raise ValueError("camera.fps must be 1-60 and camera.jpeg_quality 10-95")
     if not (0 < camera["hfov_deg"] < 180 and 0 < camera["vfov_deg"] < 180):
         raise ValueError("camera field of view must be between 0 and 180 degrees")
+    if not (0.01 <= camera["max_box_area"] <= 1.0 and 0.05 <= camera["max_box_dim"] <= 1.0):
+        raise ValueError("camera.max_box_area must be 0.01-1.0 and max_box_dim 0.05-1.0")
+    if not (0.0 <= camera["min_box_dim"] < camera["max_box_dim"] and camera["max_aspect_ratio"] >= 1.0):
+        raise ValueError("camera.min_box_dim must be < max_box_dim and max_aspect_ratio >= 1.0")
 
     acoustic = settings["acoustic"]
     device = acoustic["device"]
@@ -303,6 +318,8 @@ def validate(settings: dict) -> None:
         raise ValueError("acoustic CNN needs 0.2 <= cnn_window_s <= 10 and 0.05 <= cnn_hop_s <= cnn_window_s")
     if not 0.0 < acoustic["cnn_confidence"] <= 1.0:
         raise ValueError("acoustic.cnn_confidence must be in (0, 1]")
+    if not isinstance(acoustic["cnn_confirm_hops"], int) or acoustic["cnn_confirm_hops"] < 1:
+        raise ValueError("acoustic.cnn_confirm_hops must be an integer >= 1")
 
     cloud = settings["cloud"]
     if cloud["enabled"] and not str(cloud["url"]).startswith("https://"):

@@ -1,0 +1,2 @@
+time,frame,azimuth_deg,elevation_deg,confidence,label
+2026-12-01T16:55:16.077+00:00,3,1.38,93.63,0.820,copter_drone

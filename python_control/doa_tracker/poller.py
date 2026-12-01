@@ -101,10 +101,23 @@ FAST_EXTRAS = ("AUDIO_MGR_SELECTED_AZIMUTHS",)
 class SharedState:
     """Latest snapshot plus module status, with a way to wait for the next update."""
 
-    def __init__(self):
+    def __init__(self, camera_lock: bool = False):
         self._cond = threading.Condition()
         self._snapshot = {"seq": 0, "t": 0.0, "ok": False, "error": "Starting", "tracked_deg": None}
         self._modules = {}
+        self._controls = {"camera_lock": bool(camera_lock)}
+
+    def camera_lock(self) -> bool:
+        with self._cond:
+            return bool(self._controls.get("camera_lock", False))
+
+    def set_camera_lock(self, enabled: bool) -> bool:
+        value = bool(enabled)
+        with self._cond:
+            self._controls["camera_lock"] = value
+            self._snapshot = dict(self._snapshot, seq=self._snapshot["seq"] + 1)
+            self._cond.notify_all()
+        return value
 
     def publish(self, snapshot: dict) -> None:
         with self._cond:
@@ -128,6 +141,7 @@ class SharedState:
         with self._cond:
             snapshot = dict(self._snapshot)
             snapshot["modules"] = copy.deepcopy(self._modules)
+            snapshot["controls"] = dict(self._controls)
         return snapshot
 
     def wait_newer(self, seq: int, timeout: float) -> dict:
@@ -146,7 +160,7 @@ class DoaPoller:
         self.drone_min_dbfs = float(tracking.get("drone_min_dbfs", -42.0))
         self.min_speech_energy = float(tracking.get("min_speech_energy", 0.0))
         self.smoothing = float(tracking.get("smoothing", 0.35))
-        self.mute_during_servo_s = float(tracking.get("mute_during_servo_s", 0.3))
+        self.mute_during_servo_s = float(tracking.get("mute_during_servo_s", 0.5))
         confirm_s = float(tracking.get("confirm_s", 0.2))
         self.confirm_polls = max(1, round(confirm_s * device["poll_hz"])) if confirm_s > 0 else 1
         self.recent_raw: collections.deque[float | None] = collections.deque(maxlen=self.confirm_polls)
@@ -242,23 +256,22 @@ class DoaPoller:
         return degrees(self.azimuths[3])
 
     def _drone_active(self) -> bool:
-        """True when a drone or strong non-speech acoustic target is present."""
+        """True ONLY when the measurement-mic acoustic detector confirms a real drone (BPF or CNN).
+
+        Camera detections and unconfirmed room-noise spikes intentionally do NOT unlock free_beam,
+        so when no drone is flying, all four human-VAD anti-jitter protections stay 100% active.
+        """
         if not self.track_drones:
             return False
-        tilt = self.state.module("tilt") or {}
-        if tilt.get("mode") == "track":
-            return True
         acoustic = self.state.module("acoustic") or {}
         if not acoustic.get("ready"):
             return False
-        if acoustic.get("detected") or acoustic.get("cnn_detected") or acoustic.get("bpf_detected") or acoustic.get("comb_active"):
+        if acoustic.get("detected") or acoustic.get("cnn_detected") or acoustic.get("bpf_detected"):
             return True
-        prob = acoustic.get("cnn_drone_prob")
-        if prob is not None and float(prob) >= self.drone_cnn_prob:
-            return True
-        level = acoustic.get("level_dbfs")
-        if self.drone_min_dbfs < 0.0 and level is not None and float(level) >= self.drone_min_dbfs:
-            return True
+        if self.drone_min_dbfs < 0.0:
+            level = acoustic.get("level_dbfs")
+            if level is not None and float(level) >= self.drone_min_dbfs:
+                return True
         return False
 
     def _servo_muted(self, now_mono: float) -> bool:
@@ -313,28 +326,38 @@ class DoaPoller:
             active_mode = "idle"
 
         self.recent_raw.append(raw if raw_valid else None)
-        valid_angles = [float(a) for a in self.recent_raw if a is not None]
-        needed_hits = max(1, self.confirm_polls - 1) if self.confirm_polls >= 4 else self.confirm_polls
         live = False
-        if raw_valid and len(valid_angles) >= needed_hits:
-            best_cluster: list[float] = []
-            for anchor in valid_angles:
-                cluster = [b for b in valid_angles if abs(wrap180(b - anchor)) <= CONFIRM_SPREAD_DEG]
-                if len(cluster) > len(best_cluster):
-                    best_cluster = cluster
-            if len(best_cluster) >= needed_hits:
-                mean_deg = circular_mean_deg(best_cluster)
+        if active_mode == "drone":
+            # Confirmed drone flying: tolerate up to 1 wall-reflection outlier in the window.
+            valid_angles = [float(a) for a in self.recent_raw if a is not None]
+            needed_hits = max(1, self.confirm_polls - 1) if self.confirm_polls >= 4 else self.confirm_polls
+            if raw_valid and len(valid_angles) >= needed_hits:
+                best_cluster: list[float] = []
+                for anchor in valid_angles:
+                    cluster = [b for b in valid_angles if abs(wrap180(b - anchor)) <= CONFIRM_SPREAD_DEG]
+                    if len(cluster) > len(best_cluster):
+                        best_cluster = cluster
+                if len(best_cluster) >= needed_hits:
+                    mean_deg = circular_mean_deg(best_cluster)
+                    live = True
+        elif raw_valid and len(self.recent_raw) == self.confirm_polls and all(a is not None for a in self.recent_raw):
+            # Human VAD mode (drone off): strict all-polls-consistent confirmation for zero jitter.
+            window = [float(a) for a in self.recent_raw if a is not None]
+            mean_deg = circular_mean_deg(window)
+            if max(abs(wrap180(a - mean_deg)) for a in window) <= 20.0:
                 live = True
-                if (
-                    self.tracked is None
-                    or self.tracked_at is None
-                    or (now - self.tracked_at) > FRESH_ACQUIRE_GAP_S
-                    or abs(wrap180(mean_deg - self.tracked)) > SNAP_JUMP_DEG
-                ):
-                    self.tracked = mean_deg
-                else:
-                    self.tracked = (self.tracked + self.smoothing * wrap180(mean_deg - self.tracked)) % 360.0
-                self.tracked_at = now
+
+        if live:
+            if (
+                self.tracked is None
+                or self.tracked_at is None
+                or (now - self.tracked_at) > FRESH_ACQUIRE_GAP_S
+                or abs(wrap180(mean_deg - self.tracked)) > SNAP_JUMP_DEG
+            ):
+                self.tracked = mean_deg
+            else:
+                self.tracked = (self.tracked + self.smoothing * wrap180(mean_deg - self.tracked)) % 360.0
+            self.tracked_at = now
 
         beams = []
         for index, name in enumerate(BEAM_NAMES):
