@@ -33,6 +33,8 @@ def parse_args(argv):
     parser.add_argument("--no-lcd", action="store_true", help="do not use the LCD")
     parser.add_argument("--no-acoustic", action="store_true",
                         help="do not capture the USB measurement microphone (spectrogram and drone BPF)")
+    parser.add_argument("--no-drone-beam", action="store_true",
+                        help="do not run the dedicated 4-mic raw-audio drone SRP-PHAT beamformer")
     parser.add_argument("--no-dashboard", action="store_true", help="do not serve the web dashboard")
     parser.add_argument("--no-cloud", action="store_true", help="do not upload the drone track to Supabase")
     parser.add_argument("--host", help="dashboard bind address")
@@ -67,6 +69,8 @@ def load_settings(args) -> dict:
         settings["lcd"]["enabled"] = False
     if args.no_acoustic:
         settings["acoustic"]["enabled"] = False
+    if args.no_drone_beam:
+        settings["drone_beam"]["enabled"] = False
     if args.no_dashboard:
         settings["dashboard"]["enabled"] = False
     if args.no_cloud:
@@ -164,6 +168,14 @@ def main(argv=None) -> int:
                                         args=(stop,), name="acoustic"))
     else:
         state.set_module("acoustic", {"enabled": False})
+
+    if settings["drone_beam"]["enabled"] and settings["tracking"]["track_drones"]:
+        from .drone_beam import DroneBeamModule
+        workers.append(threading.Thread(
+            target=DroneBeamModule(settings["drone_beam"], state).run,
+            args=(stop,), name="drone-beam"))
+    else:
+        state.set_module("drone_beam", {"enabled": False})
 
     server = None
     if settings["dashboard"]["enabled"]:

@@ -239,6 +239,7 @@
       <span><i style="background:#7d8cff"></i>Beam 2</span>
       <span><i style="background:#c084fc"></i>Free-running</span>
       <span><i style="background:#3dd68c"></i>Auto-select beam</span>
+      <span><i style="background:#ff4d8d"></i>Drone 4-mic</span>
     </div>
   </div>
   <div id="camera" hidden title="Click to enlarge">
@@ -274,9 +275,10 @@
 
     <h2>Tracking</h2>
     <table>
-      <tr><td>Source</td><td id="source">—</td></tr>
+      <tr><td>Active beam</td><td id="active-beam">—</td></tr>
+      <tr><td>Speech source</td><td id="source">—</td></tr>
       <tr><td>DOA_VALUE</td><td id="doa">—</td></tr>
-      <tr><td>Last speech</td><td id="age">—</td></tr>
+      <tr><td>Last update</td><td id="age">—</td></tr>
     </table>
 
     <h2>Hardware</h2>
@@ -294,6 +296,7 @@
 
     <h2>Drone (acoustic)</h2>
     <table>
+      <tr id="drone-beam-row"><td>Drone 4-mic beam</td><td id="drone-beam-state">—</td></tr>
       <tr id="cnn-row"><td>CNN (spectrogram)</td><td id="cnn-state">—</td></tr>
       <tr><td>CNN drone score</td><td id="cnn-prob">—</td></tr>
       <tr id="bpf-row"><td>Blade-pass signature</td><td id="bpf-state">—</td></tr>
@@ -341,6 +344,7 @@ const BEAM_COLORS = [
   [0.49, 0.55, 1.00, 0.85],
   [0.75, 0.52, 0.99, 0.85],
   [0.24, 0.84, 0.55, 0.90],
+  [1.00, 0.30, 0.55, 0.92],
 ];
 
 const arrivals = [];
@@ -381,10 +385,19 @@ function fmtEnergy(value) {
 }
 
 const SOURCE_NAMES = {
-  auto_beam: "Auto-select beam",
+  auto_beam: "Auto-select focus beam",
   free_beam: "Free-running beam",
   doa: "DOA_VALUE",
   processed: "Processed DoA",
+};
+
+const ACTIVE_BEAM_NAMES = {
+  speech_focus: "Speech focus beam",
+  drone_4mic: "Drone 4-mic SRP-PHAT",
+  drone_4mic_waiting: "Drone 4-mic (starting)",
+  free_beam: "Free-running beam",
+  servo_muted: "Muted (servo moving)",
+  idle: "Idle (VAD gated)",
 };
 
 let cameraLockPending = false;
@@ -458,7 +471,7 @@ function applyModules(sample) {
   document.getElementById("camera-state").textContent = moduleText(camera, camera && camera.ready
     ? camera.model + " · " + camera.width + "×" + camera.height + " · " + camera.fps + " fps" : "Starting");
   applyVision(modules, servo);
-  applyAcoustic(modules.acoustic);
+  applyAcoustic(modules.acoustic, modules.drone_beam);
   const cloud = modules.cloud;
   const cloudReady = cloud
     ? (cloud.sent || 0) + " sent" + (cloud.queued ? " · " + cloud.queued + " waiting" : "")
@@ -577,6 +590,7 @@ function applySample(sample) {
   const tracked = sample.tracked_deg;
   document.getElementById("tracked").textContent =
     tracked === null || tracked === undefined ? "---" : Math.round(tracked) % 360;
+  document.getElementById("active-beam").textContent = ACTIVE_BEAM_NAMES[sample.active_beam] || "—";
   document.getElementById("source").textContent = SOURCE_NAMES[sample.tracking_source] || "—";
   if (!sample.ok) {
     dot.className = "bad";
@@ -588,20 +602,26 @@ function applySample(sample) {
   arrivals.push(sample.t);
   const rateCutoff = sample.t - 1;
   while (arrivals.length && arrivals[0] < rateCutoff) arrivals.shift();
+  const isDroneMode = sample.tracking_mode === "drone";
   dot.className = sample.speech ? "speech" : "ok";
-  status.textContent = (sample.speech ? "Speech" : "Live") + " · " + sample.transport.toUpperCase() + " · " + arrivals.length + " Hz";
+  status.textContent = (sample.speech ? "Speech" : (isDroneMode ? "Drone beam" : "Live"))
+    + " · " + sample.transport.toUpperCase() + " · " + arrivals.length + " Hz";
   document.getElementById("doa").textContent = sample.doa_deg + "°";
   const age = sample.tracked_age_s;
   document.getElementById("age").textContent =
     age === null || age === undefined ? "Not yet" : (age < 1 ? "Now" : age.toFixed(0) + " s ago");
-  speech.textContent = sample.speech ? "Speech detected" : "No speech";
-  speech.className = sample.speech ? "on" : "";
+  speech.textContent = sample.speech ? "Speech focus beam"
+    : (isDroneMode ? "Drone 4-mic beam active" : "No speech");
+  speech.className = (sample.speech || isDroneMode) ? "on" : "";
 
   const energies = (sample.beams || []).map(b => b.energy || 0);
   energyPeak = Math.max(energyPeak * 0.992, ...energies, 1e-4);
   const rows = (sample.beams || []).map(beam => {
     const width = Math.max(0, Math.min(100, ((beam.energy || 0) / energyPeak) * 100));
-    return "<tr><td>" + beam.name + "<div class='bar'><span style='width:" + width.toFixed(1) + "%'></span></div></td><td>" + fmtDeg(beam.azimuth_deg) + "<br>" + fmtEnergy(beam.energy) + "</td></tr>";
+    const detail = beam.confidence !== undefined && beam.confidence !== null
+      ? Math.round(beam.confidence * 100) + "% conf"
+      : fmtEnergy(beam.energy);
+    return "<tr><td>" + beam.name + "<div class='bar'><span style='width:" + width.toFixed(1) + "%'></span></div></td><td>" + fmtDeg(beam.azimuth_deg) + "<br>" + detail + "</td></tr>";
   }).join("");
   document.getElementById("beams").innerHTML = rows;
 
@@ -657,7 +677,26 @@ acRange.addEventListener("input", () => {
   spec.dirty = true;
 });
 
-function applyAcoustic(status) {
+function applyAcoustic(status, droneBeam) {
+  const dbRow = document.getElementById("drone-beam-row");
+  const dbCell = document.getElementById("drone-beam-state");
+  if (!droneBeam || droneBeam.enabled === false) {
+    dbRow.className = "";
+    dbCell.textContent = "Off";
+  } else if (!droneBeam.ready) {
+    dbRow.className = "";
+    dbCell.textContent = droneBeam.error || "Starting 4-mic stream…";
+  } else {
+    const active = !!(latest && latest.active_beam === "drone_4mic") || !!droneBeam.sustained;
+    dbRow.className = active ? "alarm" : "";
+    const conf = Math.round((droneBeam.confidence || 0) * 100);
+    const snr = droneBeam.snr_db !== null && droneBeam.snr_db !== undefined
+      ? " (+" + Math.round(droneBeam.snr_db) + " dB)" : "";
+    dbCell.textContent = droneBeam.azimuth_deg !== null && droneBeam.azimuth_deg !== undefined
+      ? fmtDeg(droneBeam.azimuth_deg) + " · " + conf + "%" + snr
+      : "Standby" + snr;
+  }
+
   const panel = document.getElementById("acoustic");
   spec.status = status || null;
   const off = !status || status.enabled === false;

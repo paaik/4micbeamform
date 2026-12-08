@@ -20,9 +20,11 @@ poll_hz = 20.0
 source = "auto_beam"
 # Hold heading in a quiet room unless speech (or a confirmed acoustic drone) is active.
 speech_only = true
-# Only switch to XVF3800's free-running beam when the USB measurement mic CONFIRMS a real drone
-# (confirmed BPF propeller harmonic comb or confirmed CNN drone). When no drone is on, all four
-# human-VAD anti-jitter protections stay 100% active.
+# Dual-beam architecture:
+#   1. Speech Focus Beam ("auto_beam" + XVF3800 VAD + min_speech_energy) tracks human speakers.
+#   2. Dedicated 4-Mic Drone Beamformer ([drone_beam] below) tracks loud drone propeller noise
+#      on the raw 4-mic array whenever CNN/BPF or sustained coherent drone SNR detects a drone.
+#      When no drone is flying, all four human-VAD anti-jitter protections stay 100% active.
 track_drones = true
 drone_min_dbfs = 0.0       # 0.0 = off (do not unlock on ordinary room loud sounds; rely on CNN/BPF confirmation)
 # Reject weak false VAD triggers (servo buzz / room murmur ~7e4; real speech is ~5e5-5e6+).
@@ -168,6 +170,21 @@ cnn_window_s = 1.0         # 1.0 s audio window resampled to 22.05 kHz -> 64-ban
 cnn_hop_s = 0.5            # run CNN classification every 0.5 s
 cnn_confidence = 0.65      # minimum "Drone" class probability per hop
 cnn_confirm_hops = 2       # require 2 consecutive Drone hops (1.0 s) to avoid brief room-noise false triggers
+
+[drone_beam]
+# Dedicated 4-Mic Loud-Drone Beamformer (runs alongside XVF3800's Speech Focus Beam):
+# Captures the 4 amplified linear microphones from the reSpeaker USB audio stream (works on both
+# 16k6ch and 48k2ch firmware via RAM routing, restored on exit) and runs an alias-free 200-2600 Hz
+# Excess-SNR + Propeller-Harmonic-Comb + Phase-Coherence SRP-PHAT beamformer at 10 Hz.
+enabled = true
+device = "auto"            # "auto" = reSpeaker XVF3800 USB audio input
+window_s = 0.35            # 350 ms STFT analysis window
+hop_s = 0.10               # 10 Hz azimuth update rate
+min_freq_hz = 200.0        # reject < 200 Hz HVAC / room rumble
+max_freq_hz = 2600.0       # stay at/below the 66.6 mm square array's 2,575 Hz spatial aliasing limit
+min_confidence = 0.32      # minimum SRP-PHAT peak sharpness + 4-mic phase coherence
+trigger_snr_db = 12.0      # excess SNR above ambient floor for standalone loud-drone lock
+trigger_s = 0.6            # require 0.6 s of sustained loud coherent drone noise to self-trigger
 
 [cloud]
 # Each locked drone sample (the same rows as logs/drone_track.csv) is uploaded to Supabase.

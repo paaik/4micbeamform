@@ -378,14 +378,20 @@ class AcousticModule:
                                        "pip install sounddevice): {}".format(exc)) from exc
                 self.sd = sounddevice
             else:
-                # PortAudio only lists devices present when it started; rescan for hot-plugged mics.
-                self.sd._terminate()
-                self.sd._initialize()
-            found = find_microphone(self.sd, self.cfg["device"])
-            if found is None:
-                raise RuntimeError("No USB microphone found" if self.cfg["device"] == "auto"
-                                   else "No input device matches {!r}".format(self.cfg["device"]))
-            self.stream, self.rate = self._start(*found)
+                from .drone_beam import PORTAUDIO_LOCK, can_rescan_portaudio
+                with PORTAUDIO_LOCK:
+                    if can_rescan_portaudio():
+                        # PortAudio only lists devices present when it started; rescan for hot-plugged mics.
+                        self.sd._terminate()
+                        self.sd._initialize()
+            from .drone_beam import PORTAUDIO_LOCK, register_stream
+            with PORTAUDIO_LOCK:
+                found = find_microphone(self.sd, self.cfg["device"])
+                if found is None:
+                    raise RuntimeError("No USB microphone found" if self.cfg["device"] == "auto"
+                                       else "No input device matches {!r}".format(self.cfg["device"]))
+                self.stream, self.rate = self._start(*found)
+                register_stream()
         except Exception as exc:
             if str(exc) != self.error:
                 log.warning("Measurement microphone unavailable: %s", exc)
@@ -548,12 +554,15 @@ class AcousticModule:
 
     def _close(self) -> None:
         if self.stream is not None:
-            try:
-                self.stream.abort()
-                self.stream.close()
-            except Exception:
-                pass
-            self.stream = None
+            from .drone_beam import PORTAUDIO_LOCK, unregister_stream
+            with PORTAUDIO_LOCK:
+                try:
+                    self.stream.abort()
+                    self.stream.close()
+                except Exception:
+                    pass
+                self.stream = None
+                unregister_stream()
         self.level = None
         self.cnn_result = None
         self.cnn_detected = False

@@ -133,6 +133,19 @@ DEFAULTS = {
         "cnn_confidence": 0.65,
         "cnn_confirm_hops": 2,
     },
+    "drone_beam": {
+        "enabled": True,
+        "device": "auto",
+        "window_s": 0.35,
+        "hop_s": 0.10,
+        "min_freq_hz": 200.0,
+        "max_freq_hz": 2600.0,
+        "sound_speed_mps": 343.0,
+        "min_confidence": 0.32,
+        "trigger_snr_db": 12.0,
+        "trigger_s": 0.6,
+        "background_s": 30.0,
+    },
     "cloud": {
         "enabled": False,
         "url": "",
@@ -160,6 +173,7 @@ CHOICES = {
     ("tilt", "servo_type"): ("continuous", "positional"),
     ("tilt", "direction"): (1, -1),
     ("acoustic", "cnn_enabled"): (True, False),
+    ("drone_beam", "enabled"): (True, False),
 }
 
 
@@ -320,6 +334,23 @@ def validate(settings: dict) -> None:
         raise ValueError("acoustic.cnn_confidence must be in (0, 1]")
     if not isinstance(acoustic["cnn_confirm_hops"], int) or acoustic["cnn_confirm_hops"] < 1:
         raise ValueError("acoustic.cnn_confirm_hops must be an integer >= 1")
+
+    db = settings["drone_beam"]
+    db_dev = db["device"]
+    if isinstance(db_dev, bool) or not isinstance(db_dev, (int, str)) or db_dev == "":
+        raise ValueError('drone_beam.device must be "auto", part of the device name, or a device index')
+    if not (0.10 <= db["window_s"] <= 2.0 and 0.04 <= db["hop_s"] <= db["window_s"]):
+        raise ValueError("drone_beam needs 0.10 <= window_s <= 2.0 and 0.04 <= hop_s <= window_s")
+    if not 50.0 <= db["min_freq_hz"] < db["max_freq_hz"] <= 8000.0:
+        raise ValueError("drone_beam needs 50 <= min_freq_hz < max_freq_hz <= 8000 Hz")
+    if not 300.0 <= db["sound_speed_mps"] <= 380.0:
+        raise ValueError("drone_beam.sound_speed_mps must be 300-380 m/s")
+    if not 0.05 <= db["min_confidence"] <= 1.0:
+        raise ValueError("drone_beam.min_confidence must be 0.05-1.0")
+    if not 3.0 <= db["trigger_snr_db"] <= 60.0:
+        raise ValueError("drone_beam.trigger_snr_db must be 3-60 dB")
+    if not 0.1 <= db["trigger_s"] <= 10.0 or db["background_s"] < 0:
+        raise ValueError("drone_beam.trigger_s must be 0.1-10 s and background_s >= 0")
 
     cloud = settings["cloud"]
     if cloud["enabled"] and not str(cloud["url"]).startswith("https://"):

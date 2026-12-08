@@ -66,6 +66,13 @@ def run(settings: dict) -> int:
         line(None, "mic", "disabled")
         line(None, "cnn", "disabled")
 
+    if settings["drone_beam"]["enabled"] and settings["tracking"]["track_drones"]:
+        db_ok, db_detail = check_drone_beam(settings["drone_beam"])
+        failed |= db_ok is False
+        line(db_ok, "drone beam", db_detail)
+    else:
+        line(None, "drone beam", "disabled")
+
     if settings["cloud"]["enabled"]:
         from .cloud import check_connection
         ok, detail = check_connection(settings["cloud"])
@@ -104,6 +111,22 @@ def check_cnn(acoustic: dict) -> tuple[bool, str]:
         return False, str(exc)
     return True, "{} ({}, classes {}, test -> {})".format(
         resolve_cnn_model_path(acoustic).name, detector.backend, detector.class_names, sample["label"])
+
+
+def check_drone_beam(drone_beam: dict) -> tuple[bool | None, str]:
+    try:
+        import sounddevice as sd
+    except (ImportError, OSError) as exc:
+        return False, "sounddevice/PortAudio missing (sudo apt install libportaudio2): {}".format(exc)
+    from .drone_beam import find_respeaker_audio
+
+    found = find_respeaker_audio(sd, drone_beam["device"])
+    if found is None:
+        return None, "reSpeaker USB audio input not visible yet (will auto-attach when ready)"
+    idx, name, ch = found
+    rate = int(sd.query_devices(idx).get("default_samplerate", 16000))
+    mode = "6ch direct 16 kHz" if ch >= 6 else "2ch packed 48->16 kHz"
+    return True, "{} (device {}, {} ch @ {} Hz -> {})".format(name.strip(), idx, ch, rate, mode)
 
 
 def check_camera() -> tuple[bool, str]:

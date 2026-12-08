@@ -80,6 +80,7 @@ def route_label(pair):
 
 INFO_ONCE = (
     ("VERSION", "firmware", lambda v: [int(x) for x in v]),
+    ("BLD_MSG", "build_msg", str),
     ("AEC_NUM_MICS", "mic_count", lambda v: int(v[0])),
     ("AEC_MIC_ARRAY_TYPE", "array_type", lambda v: int(v[0])),
     ("AEC_MIC_ARRAY_GEO", "mics", lambda v: [
@@ -106,6 +107,15 @@ class SharedState:
         self._snapshot = {"seq": 0, "t": 0.0, "ok": False, "error": "Starting", "tracked_deg": None}
         self._modules = {}
         self._controls = {"camera_lock": bool(camera_lock)}
+        self._routing_mode: str | None = None
+
+    def routing_mode(self) -> str | None:
+        with self._cond:
+            return self._routing_mode
+
+    def set_routing_mode(self, mode: str | None) -> None:
+        with self._cond:
+            self._routing_mode = mode
 
     def camera_lock(self) -> bool:
         with self._cond:
@@ -171,6 +181,8 @@ class DoaPoller:
         self.tracked = None
         self.tracked_at = None
         self.last_error = None
+        self._applied_routing: str | None = None
+        self._saved_routing: list[tuple[str, list[int]]] = []
         self._reset_link_state()
 
     def _reset_link_state(self):
@@ -182,6 +194,8 @@ class DoaPoller:
         self.cycle = 0
         self.reads = 0
         self.rate_window_start = time.monotonic()
+        self._applied_routing = None
+        self._saved_routing = []
 
     def run(self, stop: threading.Event) -> None:
         try:
@@ -206,6 +220,7 @@ class DoaPoller:
             self.last_error = None
             log.info("Connected to the XVF3800 over %s", self.transport.name.upper())
 
+        self._sync_mic_routing()
         doa = self.transport.read("DOA_VALUE")
         self.azimuths = self.transport.read("AEC_AZIMUTH_VALUES")
         try:
@@ -255,14 +270,60 @@ class DoaPoller:
             return degrees(self.azimuths[2])
         return degrees(self.azimuths[3])
 
-    def _drone_active(self) -> bool:
-        """True ONLY when the measurement-mic acoustic detector confirms a real drone (BPF or CNN).
+    def _sync_mic_routing(self) -> None:
+        """Route the 4 amplified linear mic channels over USB for the dedicated drone beamformer."""
+        desired = self.state.routing_mode()
+        if desired == self._applied_routing or self.transport is None:
+            return
+        if self._applied_routing is not None:
+            self._restore_mic_routing()
+        if desired is None:
+            return
+        try:
+            if desired == "6ch":
+                regs = ("AUDIO_MGR_OP_CH3", "AUDIO_MGR_OP_CH4", "AUDIO_MGR_OP_CH5", "AUDIO_MGR_OP_CH6")
+                saved = [(reg, [int(x) for x in self.transport.read(reg)]) for reg in regs]
+                for mic_idx, reg in enumerate(regs):
+                    self.transport.write(reg, [3, mic_idx])
+                self._saved_routing = saved
+                self._applied_routing = "6ch"
+                log.info("Routed XVF3800 CH3..CH6 -> amplified linear mics 0..3 for 4-mic drone beamformer")
+            elif desired == "2ch_packed":
+                saved = [
+                    ("AUDIO_MGR_OP_PACKED", [int(x) for x in self.transport.read("AUDIO_MGR_OP_PACKED")]),
+                    ("AUDIO_MGR_OP_ALL", [int(x) for x in self.transport.read("AUDIO_MGR_OP_ALL")]),
+                    ("AUDIO_MGR_OP_UPSAMPLE", [int(x) for x in self.transport.read("AUDIO_MGR_OP_UPSAMPLE")]),
+                ]
+                self.transport.write("AUDIO_MGR_OP_UPSAMPLE", [0, 0])
+                self.transport.write("AUDIO_MGR_OP_ALL", [3, 0, 3, 1, 3, 2, 3, 3, 0, 0, 0, 0])
+                self.transport.write("AUDIO_MGR_OP_PACKED", [1, 1])
+                self._saved_routing = saved
+                self._applied_routing = "2ch_packed"
+                log.info("Routed XVF3800 48k stereo -> packed 16k linear mics 0..3 for 4-mic drone beamformer")
+        except Exception as exc:
+            log.warning("Could not configure XVF3800 raw-mic routing (%s): %s", desired, exc)
 
-        Camera detections and unconfirmed room-noise spikes intentionally do NOT unlock free_beam,
-        so when no drone is flying, all four human-VAD anti-jitter protections stay 100% active.
+    def _restore_mic_routing(self) -> None:
+        if self.transport is not None and self._saved_routing:
+            for reg, values in self._saved_routing:
+                try:
+                    self.transport.write(reg, values)
+                except Exception:
+                    pass
+        self._saved_routing = []
+        self._applied_routing = None
+
+    def _drone_active(self) -> bool:
+        """True when a drone is confirmed acoustically (CNN/BPF) or by sustained 4-mic coherent drone SNR.
+
+        Camera detections and brief room bumps intentionally do NOT trigger drone mode, so when no
+        drone is flying, all four human-VAD anti-jitter protections stay 100% active.
         """
         if not self.track_drones:
             return False
+        drone_beam = self.state.module("drone_beam") or {}
+        if drone_beam.get("ready") and drone_beam.get("sustained"):
+            return True
         acoustic = self.state.module("acoustic") or {}
         if not acoustic.get("ready"):
             return False
@@ -301,29 +362,48 @@ class DoaPoller:
         speech_active = speech and (self.min_speech_energy <= 0.0 or peak_energy >= self.min_speech_energy)
         drone_active = self._drone_active()
 
-        # XVF3800's auto_beam (index 3) and speech VAD intentionally ignore steady non-speech
-        # propeller hum and stay frozen on the last human speaker. Switch to the free-running
-        # spatial beam (index 2) whenever a drone/loud non-speech source is active.
+        drone_beam = self.state.module("drone_beam") or {}
+        drone_beam_ready = bool(drone_beam.get("ready")) and drone_beam.get("azimuth_deg") is not None
+
+        # Dual-beam tracking:
+        #   Beam 1 (speech_focus): XVF3800 hardware Auto-select focus beam + VAD for human speech.
+        #   Beam 2 (drone_4mic):   Dedicated 200-2600 Hz alias-free Excess-SNR + Harmonic-Comb
+        #                          SRP-PHAT beamformer on the 4 raw linear mics for loud drones.
+        active_beam = "idle"
         if servo_muted:
             raw = self._source_angle(doa_deg)
             raw_valid = False
             active_mode = "servo_muted"
-        elif speech_active:
+            active_beam = "servo_muted"
+        elif speech_active and not (drone_active and drone_beam.get("sustained") and (drone_beam.get("snr_db") or 0.0) >= 18.0):
             raw = self._source_angle(doa_deg)
             raw_valid = raw is not None
             active_mode = "speech"
+            active_beam = "speech_focus"
         elif drone_active:
-            raw = self._source_angle(doa_deg, source_override="free_beam")
-            raw_valid = raw is not None
             active_mode = "drone"
+            if drone_beam_ready:
+                raw = float(drone_beam["azimuth_deg"])
+                raw_valid = bool(drone_beam.get("confident")) or float(drone_beam.get("confidence") or 0.0) >= 0.24
+                active_beam = "drone_4mic"
+            elif drone_beam.get("enabled") is False:
+                raw = self._source_angle(doa_deg, source_override="free_beam")
+                raw_valid = raw is not None
+                active_beam = "free_beam"
+            else:
+                raw = None
+                raw_valid = False
+                active_beam = "drone_4mic_waiting"
         elif not self.speech_only:
             raw = self._source_angle(doa_deg)
             raw_valid = raw is not None
             active_mode = "continuous"
+            active_beam = "speech_focus"
         else:
             raw = self._source_angle(doa_deg)
             raw_valid = False
             active_mode = "idle"
+            active_beam = "idle"
 
         self.recent_raw.append(raw if raw_valid else None)
         live = False
@@ -366,6 +446,15 @@ class DoaPoller:
                 "azimuth_deg": degrees(self.azimuths[index]),
                 "energy": num(self.energy[index]),
             })
+        if drone_beam.get("enabled") is not False:
+            db_conf = float(drone_beam.get("confidence") or 0.0)
+            beams.append({
+                "name": "Drone 4-mic",
+                "azimuth_deg": drone_beam.get("azimuth_deg") if drone_beam_ready else None,
+                "energy": max(peak_energy, 2e5) * min(1.0, db_conf / 0.75) if drone_beam_ready else 0.0,
+                "confidence": drone_beam.get("confidence"),
+                "snr_db": drone_beam.get("snr_db"),
+            })
         snapshot = {
             "t": now,
             "ok": True,
@@ -375,6 +464,7 @@ class DoaPoller:
             "speech": speech,
             "servo_muted": servo_muted,
             "tracking_mode": active_mode,
+            "active_beam": active_beam,
             "beams": beams,
             "selected_deg": [degrees(self.selected[0]), degrees(self.selected[1])],
             "tracking_source": self.source,
@@ -402,6 +492,7 @@ class DoaPoller:
 
     def _close(self) -> None:
         if self.transport is not None:
+            self._restore_mic_routing()
             try:
                 self.transport.close()
             except Exception:

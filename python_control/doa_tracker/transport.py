@@ -50,8 +50,26 @@ class Transport:
     def raw_read(self, resid: int, cmdid: int, length: int) -> bytes:
         raise NotImplementedError
 
+    def raw_write(self, resid: int, cmdid: int, payload: bytes) -> None:
+        raise NotImplementedError
+
     def close(self) -> None:
         pass
+
+    def write(self, name: str, values) -> None:
+        resid, cmdid, count, access, kind = xvf_host.PARAMETERS[name][:5]
+        if access == "ro":
+            raise TransportError("{} is read-only".format(name))
+        if kind == "char":
+            raw = values.encode("utf-8") if isinstance(values, str) else bytes(values)
+            payload = raw[:count].ljust(count, b"\x00")
+        else:
+            seq = list(values)
+            if len(seq) != count:
+                raise TransportError("{} expects {} values, got {}".format(name, count, len(seq)))
+            cast = float if kind in ("float", "radians") else int
+            payload = struct.pack("<" + TYPE_FORMAT[kind] * count, *(cast(v) for v in seq))
+        self.raw_write(resid, cmdid, payload)
 
     def read(self, name: str):
         resid, cmdid, count, _access, kind = xvf_host.PARAMETERS[name][:5]
@@ -95,6 +113,11 @@ class UsbTransport(Transport):
             0, cmdid, resid, length, USB_TIMEOUT_MS)
         return bytes(response)
 
+    def raw_write(self, resid: int, cmdid: int, payload: bytes) -> None:
+        self._device.dev.ctrl_transfer(
+            usb.util.CTRL_OUT | usb.util.CTRL_TYPE_VENDOR | usb.util.CTRL_RECIPIENT_DEVICE,
+            0, cmdid, resid, payload, USB_TIMEOUT_MS)
+
     def close(self) -> None:
         self._device.close()
 
@@ -124,6 +147,10 @@ class I2cTransport(Transport):
         response = self._msg.read(self._address, length)
         self._bus.i2c_rdwr(request, response)
         return bytes(list(response))
+
+    def raw_write(self, resid: int, cmdid: int, payload: bytes) -> None:
+        request = self._msg.write(self._address, [resid, cmdid, len(payload), *payload])
+        self._bus.i2c_rdwr(request)
 
     def close(self) -> None:
         self._bus.close()
