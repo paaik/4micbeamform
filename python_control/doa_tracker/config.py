@@ -19,6 +19,7 @@ DEFAULTS = {
     },
     "tracking": {
         "source": "auto_beam",
+        "control_mode": "auto",
         "speech_only": True,
         "track_drones": True,
         "drone_cnn_prob": 0.65,
@@ -163,6 +164,7 @@ DEFAULTS = {
 CHOICES = {
     ("device", "transport"): ("auto", "usb", "i2c"),
     ("tracking", "source"): ("auto_beam", "free_beam", "doa", "processed"),
+    ("tracking", "control_mode"): ("auto", "respeaker_doa", "default_doa", "drone_4mic", "yolo"),
     ("tracking", "track_drones"): (True, False),
     ("servo", "backend"): ("auto", "hardware", "software"),
     ("servo", "servo_type"): ("continuous", "positional"),

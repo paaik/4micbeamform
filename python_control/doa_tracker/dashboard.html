@@ -142,6 +142,33 @@
   .lock-pill.armed { color: var(--amber); border-color: rgba(255, 176, 32, 0.65); background: rgba(255, 176, 32, 0.10); }
   .lock-pill.tracking { color: #0b2418; background: var(--ok); border-color: var(--ok); }
   .lock-pill:disabled { opacity: 0.55; cursor: wait; }
+  .mode-stack {
+    display: flex; flex-direction: column; gap: 8px; margin-top: 4px;
+  }
+  .mode-btn {
+    margin: 0; width: 100%; text-align: left;
+    display: flex; flex-direction: column; gap: 2px;
+    padding: 9px 11px; border-radius: 8px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.02);
+    color: var(--text); cursor: pointer;
+  }
+  .mode-btn strong {
+    font-size: 12px; font-weight: 650; letter-spacing: 0.02em;
+  }
+  .mode-btn span {
+    color: var(--muted); font-size: 11px; line-height: 1.35;
+  }
+  .mode-btn:hover { border-color: #55647c; }
+  .mode-btn.active {
+    border-color: rgba(61, 214, 140, 0.75);
+    background: rgba(61, 214, 140, 0.10);
+  }
+  .mode-btn.active strong { color: var(--ok); }
+  .mode-btn:disabled { opacity: 0.55; cursor: wait; }
+  #mode-hint {
+    margin-top: 8px; color: var(--muted); font-size: 11px; line-height: 1.35;
+  }
   #cam-empty {
     position: absolute; inset: 0; display: grid; place-items: center;
     color: var(--muted); font-size: 12px; text-align: center; padding: 12px;
@@ -336,6 +363,31 @@
 
     <h2>Device</h2>
     <div id="device">Waiting for control data.</div>
+
+    <h2>Mode Selection</h2>
+    <div class="mode-stack" id="mode-stack" role="group" aria-label="Tracking mode selection">
+      <button type="button" class="mode-btn" data-mode="respeaker_doa" title="Force XVF3800 Auto-select speech focus beam">
+        <strong>Speech Focus</strong>
+        <span>XVF3800 Auto-select speech beam (AEC_AZIMUTH_VALUES[3]) controls pan.</span>
+      </button>
+      <button type="button" class="mode-btn" data-mode="default_doa" title="Force DOA_VALUE, the LED-ring whole-degree heading">
+        <strong>Default DOA</strong>
+        <span>DOA_VALUE (LED-ring whole-degree heading) controls pan.</span>
+      </button>
+      <button type="button" class="mode-btn" data-mode="drone_4mic" title="Force the dedicated 4-mic SRP-PHAT drone beamformer">
+        <strong>4-Mic Drone Beam</strong>
+        <span>Raw 4-mic 200–2600 Hz SRP-PHAT controls pan and the displayed beam.</span>
+      </button>
+      <button type="button" class="mode-btn" data-mode="yolo" title="Force YOLOv8 full pan + tilt camera lock">
+        <strong>YOLOv8 Pan + Tilt</strong>
+        <span>Camera detector controls both pan and tilt when a drone is locked.</span>
+      </button>
+      <button type="button" class="mode-btn" data-mode="auto" title="Automatic dual-beam handoff between speech and drone beam">
+        <strong>Auto Dual-Beam</strong>
+        <span>Speech focus for voice; switches to 4-mic drone beam when a drone is confirmed.</span>
+      </button>
+    </div>
+    <div id="mode-hint">Select which detector drives the pan-tilt camera.</div>
   </aside>
 </main>
 <script>
@@ -393,12 +445,77 @@ const SOURCE_NAMES = {
 
 const ACTIVE_BEAM_NAMES = {
   speech_focus: "Speech focus beam",
+  default_doa: "Default DOA (DOA_VALUE)",
   drone_4mic: "Drone 4-mic SRP-PHAT",
   drone_4mic_waiting: "Drone 4-mic (starting)",
   free_beam: "Free-running beam",
+  yolo: "YOLOv8 camera lock",
+  yolo_waiting: "YOLOv8 (waiting for lock)",
   servo_muted: "Muted (servo moving)",
-  idle: "Idle (VAD gated)",
+  idle: "Speech focus beam",
 };
+
+const CONTROL_MODE_NAMES = {
+  auto: "Auto Dual-Beam",
+  respeaker_doa: "Speech Focus",
+  default_doa: "Default DOA",
+  drone_4mic: "4-Mic Drone Beam",
+  yolo: "YOLOv8 Pan + Tilt",
+};
+
+const CONTROL_MODE_HINTS = {
+  auto: "Speech focus for voice; 4-mic drone beam when a drone is confirmed. Quiet rooms stay on speech_focus.",
+  respeaker_doa: "Pan follows the XVF3800 Auto-select speech focus beam only.",
+  default_doa: "Pan follows DOA_VALUE, the LED-ring whole-degree heading.",
+  drone_4mic: "Pan follows the dedicated 4-mic raw-audio SRP-PHAT drone beamformer only.",
+  yolo: "Pan and tilt follow YOLOv8 when a drone is locked in the camera.",
+};
+
+let controlModePending = false;
+async function setControlMode(mode) {
+  if (controlModePending || !mode) return;
+  controlModePending = true;
+  document.querySelectorAll(".mode-btn").forEach(btn => { btn.disabled = true; });
+  try {
+    const res = await fetch("/api/control_mode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || ("HTTP " + res.status));
+    if (latest) {
+      latest.controls = Object.assign({}, latest.controls || {}, {
+        control_mode: data.control_mode,
+        camera_lock: !!data.camera_lock,
+      });
+      latest.control_mode = data.control_mode;
+      applyModules(latest);
+      applyControlMode(data.control_mode);
+    }
+  } catch (err) {
+    console.warn("control_mode failed", err);
+  } finally {
+    controlModePending = false;
+    document.querySelectorAll(".mode-btn").forEach(btn => { btn.disabled = false; });
+  }
+}
+
+document.getElementById("mode-stack").addEventListener("click", (event) => {
+  const btn = event.target.closest(".mode-btn");
+  if (!btn) return;
+  setControlMode(btn.getAttribute("data-mode"));
+});
+
+function applyControlMode(mode) {
+  const active = mode || "auto";
+  document.querySelectorAll(".mode-btn").forEach(btn => {
+    btn.classList.toggle("active", btn.getAttribute("data-mode") === active);
+  });
+  document.getElementById("mode-hint").textContent = CONTROL_MODE_HINTS[active]
+    || CONTROL_MODE_NAMES[active]
+    || "Select which detector drives the pan-tilt camera.";
+}
 
 let cameraLockPending = false;
 async function toggleCameraLock(event) {
@@ -418,8 +535,13 @@ async function toggleCameraLock(event) {
     if (res.ok) {
       const data = await res.json();
       if (latest) {
-        latest.controls = Object.assign({}, latest.controls || {}, { camera_lock: !!data.camera_lock });
+        latest.controls = Object.assign({}, latest.controls || {}, {
+          camera_lock: !!data.camera_lock,
+          control_mode: data.control_mode || (data.camera_lock ? "yolo" : "auto"),
+        });
+        latest.control_mode = latest.controls.control_mode;
         applyModules(latest);
+        applyControlMode(latest.controls.control_mode);
       }
     }
   } catch (_err) {
@@ -472,6 +594,9 @@ function applyModules(sample) {
     ? camera.model + " · " + camera.width + "×" + camera.height + " · " + camera.fps + " fps" : "Starting");
   applyVision(modules, servo);
   applyAcoustic(modules.acoustic, modules.drone_beam);
+  const controls = (latest && latest.controls) || {};
+  applyControlMode(controls.control_mode || (latest && latest.control_mode)
+    || (controls.camera_lock ? "yolo" : "auto"));
   const cloud = modules.cloud;
   const cloudReady = cloud
     ? (cloud.sent || 0) + " sent" + (cloud.queued ? " · " + cloud.queued + " waiting" : "")
@@ -590,8 +715,12 @@ function applySample(sample) {
   const tracked = sample.tracked_deg;
   document.getElementById("tracked").textContent =
     tracked === null || tracked === undefined ? "---" : Math.round(tracked) % 360;
+  const controlsNow = sample.controls || {};
+  const modeNow = controlsNow.control_mode || sample.control_mode || (controlsNow.camera_lock ? "yolo" : "auto");
+  applyControlMode(modeNow);
   document.getElementById("active-beam").textContent = ACTIVE_BEAM_NAMES[sample.active_beam] || "—";
-  document.getElementById("source").textContent = SOURCE_NAMES[sample.tracking_source] || "—";
+  document.getElementById("source").textContent = (CONTROL_MODE_NAMES[modeNow] || "—")
+    + " · " + (SOURCE_NAMES[sample.tracking_source] || "—");
   if (!sample.ok) {
     dot.className = "bad";
     status.textContent = "No device";
@@ -603,16 +732,21 @@ function applySample(sample) {
   const rateCutoff = sample.t - 1;
   while (arrivals.length && arrivals[0] < rateCutoff) arrivals.shift();
   const isDroneMode = sample.tracking_mode === "drone";
+  const isYoloMode = sample.tracking_mode === "yolo" || modeNow === "yolo";
+  const isDefaultDoa = sample.tracking_mode === "doa" || modeNow === "default_doa";
   dot.className = sample.speech ? "speech" : "ok";
-  status.textContent = (sample.speech ? "Speech" : (isDroneMode ? "Drone beam" : "Live"))
+  status.textContent = (sample.speech ? "Speech"
+    : (isYoloMode ? "YOLO" : (isDroneMode ? "Drone beam" : (isDefaultDoa ? "Default DOA" : "Live"))))
     + " · " + sample.transport.toUpperCase() + " · " + arrivals.length + " Hz";
   document.getElementById("doa").textContent = sample.doa_deg + "°";
   const age = sample.tracked_age_s;
   document.getElementById("age").textContent =
     age === null || age === undefined ? "Not yet" : (age < 1 ? "Now" : age.toFixed(0) + " s ago");
   speech.textContent = sample.speech ? "Speech focus beam"
-    : (isDroneMode ? "Drone 4-mic beam active" : "No speech");
-  speech.className = (sample.speech || isDroneMode) ? "on" : "";
+    : (isYoloMode ? "YOLOv8 camera lock"
+      : (isDroneMode ? "Drone 4-mic beam active"
+        : (isDefaultDoa ? "Default DOA (DOA_VALUE)" : "Speech focus beam")));
+  speech.className = (sample.speech || isDroneMode || isYoloMode || isDefaultDoa) ? "on" : "";
 
   const energies = (sample.beams || []).map(b => b.energy || 0);
   energyPeak = Math.max(energyPeak * 0.992, ...energies, 1e-4);

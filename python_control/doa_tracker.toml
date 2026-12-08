@@ -18,13 +18,19 @@ poll_hz = 20.0
 # "doa"       - DOA_VALUE, the whole-degree heading the LED ring shows
 # "processed" - speech-weighted DoA from AUDIO_MGR_SELECTED_AZIMUTHS
 source = "auto_beam"
-# Hold heading in a quiet room unless speech (or a confirmed acoustic drone) is active.
+# Startup Mode Selection (also changeable live on the dashboard):
+#   "auto"          - dual-beam handoff (speech_focus <-> drone_4mic); quiet rooms stay on speech_focus
+#   "respeaker_doa" - force XVF3800 Auto-select speech focus beam for pan
+#   "default_doa"   - force DOA_VALUE (LED-ring whole-degree heading) for pan
+#   "drone_4mic"    - force the dedicated 4-mic SRP-PHAT drone beamformer for pan
+#   "yolo"          - force YOLOv8 full pan + tilt camera lock
+control_mode = "auto"
+# Hold heading unless speech / drone / forced continuous mode is active.
 speech_only = true
-# Dual-beam architecture:
+# Dual-beam architecture (used by control_mode = "auto"):
 #   1. Speech Focus Beam ("auto_beam" + XVF3800 VAD + min_speech_energy) tracks human speakers.
 #   2. Dedicated 4-Mic Drone Beamformer ([drone_beam] below) tracks loud drone propeller noise
 #      on the raw 4-mic array whenever CNN/BPF or sustained coherent drone SNR detects a drone.
-#      When no drone is flying, all four human-VAD anti-jitter protections stay 100% active.
 track_drones = true
 drone_min_dbfs = 0.0       # 0.0 = off (do not unlock on ordinary room loud sounds; rely on CNN/BPF confirmation)
 # Reject weak false VAD triggers (servo buzz / room murmur ~7e4; real speech is ~5e5-5e6+).

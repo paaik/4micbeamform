@@ -99,14 +99,31 @@ INFO_LIVE = (
 FAST_EXTRAS = ("AUDIO_MGR_SELECTED_AZIMUTHS",)
 
 
+CONTROL_MODES = ("auto", "respeaker_doa", "default_doa", "drone_4mic", "yolo")
+CONTROL_MODE_LABELS = {
+    "auto": "Auto Dual-Beam",
+    "respeaker_doa": "Speech Focus",
+    "default_doa": "Default DOA",
+    "drone_4mic": "4-Mic Drone Beam",
+    "yolo": "YOLOv8 Pan+Tilt",
+}
+
+
 class SharedState:
     """Latest snapshot plus module status, with a way to wait for the next update."""
 
-    def __init__(self, camera_lock: bool = False):
+    def __init__(self, camera_lock: bool = False, control_mode: str | None = None):
         self._cond = threading.Condition()
         self._snapshot = {"seq": 0, "t": 0.0, "ok": False, "error": "Starting", "tracked_deg": None}
         self._modules = {}
-        self._controls = {"camera_lock": bool(camera_lock)}
+        if control_mode in CONTROL_MODES:
+            mode = control_mode
+        else:
+            mode = "yolo" if camera_lock else "auto"
+        self._controls = {
+            "control_mode": mode,
+            "camera_lock": mode == "yolo",
+        }
         self._routing_mode: str | None = None
 
     def routing_mode(self) -> str | None:
@@ -117,17 +134,29 @@ class SharedState:
         with self._cond:
             self._routing_mode = mode
 
-    def camera_lock(self) -> bool:
+    def control_mode(self) -> str:
         with self._cond:
-            return bool(self._controls.get("camera_lock", False))
+            mode = self._controls.get("control_mode", "auto")
+            return mode if mode in CONTROL_MODES else "auto"
 
-    def set_camera_lock(self, enabled: bool) -> bool:
-        value = bool(enabled)
+    def set_control_mode(self, mode: str) -> str:
+        if mode not in CONTROL_MODES:
+            raise ValueError("control_mode must be one of {}".format(", ".join(CONTROL_MODES)))
         with self._cond:
-            self._controls["camera_lock"] = value
+            self._controls["control_mode"] = mode
+            self._controls["camera_lock"] = mode == "yolo"
             self._snapshot = dict(self._snapshot, seq=self._snapshot["seq"] + 1)
             self._cond.notify_all()
-        return value
+            return mode
+
+    def camera_lock(self) -> bool:
+        with self._cond:
+            return self._controls.get("control_mode") == "yolo" or bool(self._controls.get("camera_lock", False))
+
+    def set_camera_lock(self, enabled: bool) -> bool:
+        """Legacy Cam Lock toggle: ON selects YOLO mode, OFF returns to Auto Dual-Beam."""
+        self.set_control_mode("yolo" if enabled else "auto")
+        return bool(enabled)
 
     def publish(self, snapshot: dict) -> None:
         with self._cond:
@@ -364,27 +393,55 @@ class DoaPoller:
 
         drone_beam = self.state.module("drone_beam") or {}
         drone_beam_ready = bool(drone_beam.get("ready")) and drone_beam.get("azimuth_deg") is not None
+        control_mode = self.state.control_mode()
 
-        # Dual-beam tracking:
-        #   Beam 1 (speech_focus): XVF3800 hardware Auto-select focus beam + VAD for human speech.
-        #   Beam 2 (drone_4mic):   Dedicated 200-2600 Hz alias-free Excess-SNR + Harmonic-Comb
-        #                          SRP-PHAT beamformer on the 4 raw linear mics for loud drones.
-        active_beam = "idle"
+        # Mode Selection (dashboard) chooses what drives pan + the displayed beam:
+        #   auto          -> dual-beam arbitration (speech_focus <-> drone_4mic)
+        #   respeaker_doa -> force XVF3800 Auto-select speech focus beam
+        #   default_doa   -> force DOA_VALUE (LED-ring whole-degree heading)
+        #   drone_4mic    -> force 4-mic Excess-SNR + Harmonic SRP-PHAT
+        #   yolo          -> force YOLOv8 full pan + tilt camera lock
+        # Quiet-room fallback is always speech_focus (never idle).
+        loud_drone_overrides_speech = (
+            bool(drone_beam.get("sustained")) and (drone_beam.get("snr_db") or 0.0) >= 18.0
+        )
+        use_drone_beam = (
+            control_mode == "drone_4mic"
+            or (control_mode == "auto" and drone_active and (not speech_active or loud_drone_overrides_speech))
+        )
+        use_speech_beam = control_mode in ("auto", "respeaker_doa") and not use_drone_beam
+
         if servo_muted:
             raw = self._source_angle(doa_deg)
             raw_valid = False
             active_mode = "servo_muted"
             active_beam = "servo_muted"
-        elif speech_active and not (drone_active and drone_beam.get("sustained") and (drone_beam.get("snr_db") or 0.0) >= 18.0):
-            raw = self._source_angle(doa_deg)
+        elif control_mode == "yolo":
+            active_mode = "yolo"
+            tilt = self.state.module("tilt") or {}
+            lock = tilt.get("lock") if tilt.get("mode") == "track" else None
+            if lock and lock.get("azimuth_deg") is not None:
+                raw = float(lock["azimuth_deg"])
+                raw_valid = True
+                active_beam = "yolo"
+            else:
+                raw = self._source_angle(doa_deg)
+                raw_valid = False
+                active_beam = "yolo_waiting"
+        elif control_mode == "default_doa":
+            raw = self._source_angle(doa_deg, source_override="doa")
             raw_valid = raw is not None
-            active_mode = "speech"
-            active_beam = "speech_focus"
-        elif drone_active:
+            active_mode = "doa"
+            active_beam = "default_doa"
+        elif use_drone_beam:
             active_mode = "drone"
             if drone_beam_ready:
                 raw = float(drone_beam["azimuth_deg"])
-                raw_valid = bool(drone_beam.get("confident")) or float(drone_beam.get("confidence") or 0.0) >= 0.24
+                raw_valid = (
+                    control_mode == "drone_4mic"
+                    or bool(drone_beam.get("confident"))
+                    or float(drone_beam.get("confidence") or 0.0) >= 0.24
+                )
                 active_beam = "drone_4mic"
             elif drone_beam.get("enabled") is False:
                 raw = self._source_angle(doa_deg, source_override="free_beam")
@@ -394,23 +451,21 @@ class DoaPoller:
                 raw = None
                 raw_valid = False
                 active_beam = "drone_4mic_waiting"
-        elif not self.speech_only:
-            raw = self._source_angle(doa_deg)
-            raw_valid = raw is not None
-            active_mode = "continuous"
-            active_beam = "speech_focus"
         else:
+            # auto / respeaker_doa speech_focus, including quiet rooms (was idle).
             raw = self._source_angle(doa_deg)
-            raw_valid = False
-            active_mode = "idle"
-            active_beam = "idle"
+            raw_valid = raw is not None and use_speech_beam
+            active_mode = "speech" if speech_active else "continuous"
+            active_beam = "speech_focus"
 
         self.recent_raw.append(raw if raw_valid else None)
         live = False
-        if active_mode == "drone":
-            # Confirmed drone flying: tolerate up to 1 wall-reflection outlier in the window.
+        if active_mode in ("drone", "yolo", "doa"):
+            # Drone / YOLO / Default DOA: tolerate up to 1 outlier in the confirmation window.
             valid_angles = [float(a) for a in self.recent_raw if a is not None]
             needed_hits = max(1, self.confirm_polls - 1) if self.confirm_polls >= 4 else self.confirm_polls
+            if active_mode == "yolo":
+                needed_hits = 1
             if raw_valid and len(valid_angles) >= needed_hits:
                 best_cluster: list[float] = []
                 for anchor in valid_angles:
@@ -421,7 +476,7 @@ class DoaPoller:
                     mean_deg = circular_mean_deg(best_cluster)
                     live = True
         elif raw_valid and len(self.recent_raw) == self.confirm_polls and all(a is not None for a in self.recent_raw):
-            # Human VAD mode (drone off): strict all-polls-consistent confirmation for zero jitter.
+            # Speech focus: all-polls-consistent confirmation.
             window = [float(a) for a in self.recent_raw if a is not None]
             mean_deg = circular_mean_deg(window)
             if max(abs(wrap180(a - mean_deg)) for a in window) <= 20.0:
@@ -463,6 +518,7 @@ class DoaPoller:
             "doa_deg": doa_deg,
             "speech": speech,
             "servo_muted": servo_muted,
+            "control_mode": control_mode,
             "tracking_mode": active_mode,
             "active_beam": active_beam,
             "beams": beams,

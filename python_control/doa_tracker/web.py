@@ -66,6 +66,36 @@ def make_handler(state, stop: threading.Event, page: bytes, hub, spectrum=None):
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
+            if path == "/api/control_mode":
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > MAX_POST_BYTES:
+                    self.send_error(413)
+                    return
+                try:
+                    from .poller import CONTROL_MODE_LABELS, CONTROL_MODES
+                    payload = json.loads(self.rfile.read(length)) if length > 0 else {}
+                    if not isinstance(payload, dict):
+                        raise ValueError("JSON object expected")
+                    mode = str(payload.get("mode", "")).strip()
+                    if mode not in CONTROL_MODES:
+                        raise ValueError("mode must be one of {}".format(", ".join(CONTROL_MODES)))
+                    applied = state.set_control_mode(mode)
+                except (ValueError, KeyError, TypeError) as exc:
+                    body = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                log.info("Dashboard control mode -> %s", CONTROL_MODE_LABELS.get(applied, applied))
+                self._send(json.dumps({
+                    "ok": True,
+                    "control_mode": applied,
+                    "camera_lock": applied == "yolo",
+                }).encode("utf-8"), "application/json")
+                return
+
             if path == "/api/camera_lock":
                 length = int(self.headers.get("Content-Length") or 0)
                 if length > MAX_POST_BYTES:
@@ -92,7 +122,11 @@ def make_handler(state, stop: threading.Event, page: bytes, hub, spectrum=None):
                     return
                 log.info("Dashboard camera lock toggled %s",
                          "ON (camera controls pan + tilt on detection)" if enabled else "OFF (beamformer controls pan)")
-                self._send(json.dumps({"ok": True, "camera_lock": enabled}).encode("utf-8"), "application/json")
+                self._send(json.dumps({
+                    "ok": True,
+                    "camera_lock": enabled,
+                    "control_mode": "yolo" if enabled else "auto",
+                }).encode("utf-8"), "application/json")
                 return
 
             if path != "/api/detections" or hub is None:
