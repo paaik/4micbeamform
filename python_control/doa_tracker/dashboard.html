@@ -370,9 +370,9 @@
         <strong>Speech Focus</strong>
         <span>XVF3800 Auto-select speech beam (AEC_AZIMUTH_VALUES[3]) controls pan.</span>
       </button>
-      <button type="button" class="mode-btn" data-mode="default_doa" title="Force DOA_VALUE, the LED-ring whole-degree heading">
+      <button type="button" class="mode-btn" data-mode="default_doa" title="Force DOA_VALUE, the LED-ring whole-degree heading (no servo-mute blanking)">
         <strong>Default DOA</strong>
-        <span>DOA_VALUE (LED-ring whole-degree heading) controls pan.</span>
+        <span>DOA_VALUE controls pan. Servo-mute blanking is disabled in this mode.</span>
       </button>
       <button type="button" class="mode-btn" data-mode="drone_4mic" title="Force the dedicated 4-mic SRP-PHAT drone beamformer">
         <strong>4-Mic Drone Beam</strong>
@@ -466,7 +466,7 @@ const CONTROL_MODE_NAMES = {
 const CONTROL_MODE_HINTS = {
   auto: "Speech focus for voice; 4-mic drone beam when a drone is confirmed. Quiet rooms stay on speech_focus.",
   respeaker_doa: "Pan follows the XVF3800 Auto-select speech focus beam only.",
-  default_doa: "Pan follows DOA_VALUE, the LED-ring whole-degree heading.",
+  default_doa: "Pan follows DOA_VALUE (LED-ring heading). Servo-mute blanking is off in this mode.",
   drone_4mic: "Pan follows the dedicated 4-mic raw-audio SRP-PHAT drone beamformer only.",
   yolo: "Pan and tilt follow YOLOv8 when a drone is locked in the camera.",
 };

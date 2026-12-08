@@ -411,7 +411,14 @@ class DoaPoller:
         )
         use_speech_beam = control_mode in ("auto", "respeaker_doa") and not use_drone_beam
 
-        if servo_muted:
+        if control_mode == "default_doa":
+            # Default DOA intentionally skips servo-mute blanking so DOA_VALUE keeps
+            # driving pan while the motors are moving.
+            raw = self._source_angle(doa_deg, source_override="doa")
+            raw_valid = raw is not None
+            active_mode = "doa"
+            active_beam = "default_doa"
+        elif servo_muted:
             raw = self._source_angle(doa_deg)
             raw_valid = False
             active_mode = "servo_muted"
@@ -428,11 +435,6 @@ class DoaPoller:
                 raw = self._source_angle(doa_deg)
                 raw_valid = False
                 active_beam = "yolo_waiting"
-        elif control_mode == "default_doa":
-            raw = self._source_angle(doa_deg, source_override="doa")
-            raw_valid = raw is not None
-            active_mode = "doa"
-            active_beam = "default_doa"
         elif use_drone_beam:
             active_mode = "drone"
             if drone_beam_ready:
